@@ -7,9 +7,16 @@ FRONTEND_DIR="$ROOT_DIR/frontend"
 BACKEND_PORT="${BACKEND_PORT:-8765}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 HEADLESS=0
+CHAT_MODE=0
+CLI_ARGS=()
 for arg in "$@"; do
   if [ "$arg" = "--headless" ]; then
     HEADLESS=1
+  elif [ "$arg" = "--chat" ]; then
+    HEADLESS=1
+    CHAT_MODE=1
+  else
+    CLI_ARGS+=("$arg")
   fi
 done
 
@@ -63,6 +70,12 @@ for _ in $(seq 1 20); do
   sleep 0.3
 done
 
+if [ "$CHAT_MODE" -eq 1 ]; then
+  cd "$BACKEND_DIR"
+  "$BACKEND_DIR/.venv/bin/python" -m app.cli --url "http://127.0.0.1:${BACKEND_PORT}" "${CLI_ARGS[@]}"
+  exit 0
+fi
+
 if [ "$HEADLESS" -eq 0 ]; then
   echo "[Frontend] Starting Vite UI on http://localhost:${FRONTEND_PORT}"
   (
@@ -80,6 +93,7 @@ if [ "$HEADLESS" -eq 0 ]; then
 else
   echo "  Mode       : Headless Beeper-Native Multi-Bot"
 fi
+echo "  CLI Chat   : ./chat.sh"
 echo "  API Docs   : http://127.0.0.1:${BACKEND_PORT}/docs"
 echo "  Press Ctrl+C to stop."
 echo "========================================================"

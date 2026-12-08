@@ -207,6 +207,9 @@ class Database:
                     beeper_tag TEXT DEFAULT '',         -- Matrix tag e.g. u.hypit
                     icon TEXT DEFAULT '🤖',             -- Group emoji icon
                     persona TEXT DEFAULT '',            -- Custom agent persona / freedom instructions
+                    matrix_homeserver TEXT DEFAULT '',  -- Per-bot Matrix homeserver (e.g. https://matrix.org)
+                    matrix_user_id TEXT DEFAULT '',     -- Per-bot Matrix user ID (e.g. @hypit-bot:matrix.org)
+                    matrix_access_token TEXT DEFAULT '',-- Per-bot Matrix access token (separate left-side identity)
                     demo_chat_id TEXT DEFAULT '',
                     github_feed_chat_id TEXT DEFAULT '',
                     is_active INTEGER DEFAULT 0,
@@ -221,6 +224,9 @@ class Database:
             self._ensure_column(conn, "command_history", "project_slug", "TEXT NOT NULL DEFAULT 'hypit'")
             self._ensure_column(conn, "project_groups", "icon", "TEXT DEFAULT '🤖'")
             self._ensure_column(conn, "project_groups", "persona", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "project_groups", "matrix_homeserver", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "project_groups", "matrix_user_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "project_groups", "matrix_access_token", "TEXT DEFAULT ''")
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
@@ -509,6 +515,11 @@ class Database:
                 d = dict(r)
                 d["is_active"] = bool(d["is_active"])
                 d["keywords"] = [k.strip() for k in (d.get("query_keywords") or "").split(",") if k.strip()]
+                creds = self._resolve_matrix_creds(d)
+                d["matrix_homeserver"] = creds["homeserver"]
+                d["matrix_user_id"] = creds["user_id"]
+                d["matrix_configured"] = bool(creds["homeserver"] and creds["user_id"] and creds["access_token"])
+                d.pop("matrix_access_token", None)
                 out.append(d)
             return out
 
@@ -586,6 +597,9 @@ class Database:
         icon: str | None = None,
         persona: str | None = None,
         query_keywords: str | None = None,
+        matrix_homeserver: str | None = None,
+        matrix_user_id: str | None = None,
+        matrix_access_token: str | None = None,
     ) -> dict[str, Any] | None:
         clean_slug = slug.strip().lower()
         updates: list[str] = []
@@ -605,11 +619,70 @@ class Database:
         if query_keywords is not None:
             updates.append("query_keywords = ?")
             params.append(query_keywords.strip())
+        if matrix_homeserver is not None:
+            updates.append("matrix_homeserver = ?")
+            params.append(matrix_homeserver.strip().rstrip("/"))
+        if matrix_user_id is not None:
+            updates.append("matrix_user_id = ?")
+            params.append(matrix_user_id.strip())
+        if matrix_access_token is not None:
+            updates.append("matrix_access_token = ?")
+            params.append(matrix_access_token.strip())
         if updates:
             params.append(clean_slug)
             with self.connect() as conn:
                 conn.execute(f"UPDATE project_groups SET {', '.join(updates)} WHERE slug = ?", tuple(params))
         return self.get_project_group(clean_slug)
+
+    @staticmethod
+    def _resolve_matrix_creds(row: dict[str, Any]) -> dict[str, str]:
+        import os
+        import re
+
+        slug_env = re.sub(r"[^A-Z0-9]+", "_", str(row.get("slug") or "").upper()).strip("_")
+        homeserver = (
+            (row.get("matrix_homeserver") or "").strip()
+            or os.environ.get(f"MATRIX_BOT_{slug_env}_HOMESERVER", "").strip()
+            or os.environ.get("MATRIX_BOT_HOMESERVER", "").strip()
+        ).rstrip("/")
+        user_id = (
+            (row.get("matrix_user_id") or "").strip()
+            or os.environ.get(f"MATRIX_BOT_{slug_env}_USER_ID", "").strip()
+        )
+        access_token = (
+            (row.get("matrix_access_token") or "").strip()
+            or os.environ.get(f"MATRIX_BOT_{slug_env}_TOKEN", "").strip()
+            or os.environ.get(f"MATRIX_BOT_{slug_env}_ACCESS_TOKEN", "").strip()
+        )
+        if not homeserver and user_id and ":" in user_id:
+            domain = user_id.split(":", 1)[1].strip()
+            if domain:
+                homeserver = f"https://{domain}"
+        return {
+            "homeserver": homeserver,
+            "user_id": user_id,
+            "access_token": access_token,
+        }
+
+    def get_group_matrix_credentials(self, slug: str) -> dict[str, str]:
+        clean_slug = (slug or "").strip().lower()
+        if not clean_slug:
+            return {"homeserver": "", "user_id": "", "access_token": ""}
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM project_groups WHERE slug = ?", (clean_slug,)).fetchone()
+        if not row:
+            return {"homeserver": "", "user_id": "", "access_token": ""}
+        return self._resolve_matrix_creds(dict(row))
+
+    def list_matrix_bot_user_ids(self) -> set[str]:
+        ids: set[str] = set()
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM project_groups").fetchall()
+        for r in rows:
+            creds = self._resolve_matrix_creds(dict(r))
+            if creds["user_id"]:
+                ids.add(creds["user_id"])
+        return ids
 
     def activate_project_group(self, slug: str) -> dict[str, Any]:
         clean_slug = slug.strip().lower()

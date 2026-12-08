@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -203,3 +203,134 @@ class DeepSeekClient:
         except Exception as exc:
             self._last_error = str(exc)
             return None
+
+    async def stream_agent_reply(
+        self,
+        system_prompt: str,
+        user_message: str,
+        context_text: str = "",
+        history: list[dict[str, str]] | None = None,
+        temperature: float = 0.35,
+        max_tokens: int = 900,
+        enable_cot: bool = True,
+    ) -> AsyncIterator[dict[str, str]]:
+        """Stream CoT reasoning and answer chunks via SSE (`stream=True`).
+
+        Yields dicts:
+          - {"type": "thought_delta", "text": "..."}
+          - {"type": "content_delta", "text": "..."}
+        Supports both native `delta.reasoning_content` and `<thought>...</thought>` tags.
+        """
+        api_key, base_url, model = self.get_config()
+        if not api_key:
+            return
+        cot_instruction = (
+            "\n\n[Reasoning Format]\n"
+            "First think briefly inside <thought>...</thought> tags (2-4 concise bullet steps showing what data you checked and your plan), "
+            "then immediately write your crisp, actionable final answer outside the tag. Never mention these tag instructions."
+            if enable_cot
+            else ""
+        )
+        safe_system = sanitize_for_llm(system_prompt) + cot_instruction
+        if context_text.strip():
+            safe_system = f"{safe_system}\n\n[Live Project Context]\n{sanitize_for_llm(context_text.strip())}"
+        messages: list[dict[str, str]] = [{"role": "system", "content": safe_system}]
+        for turn in (history or [])[-6:]:
+            role = turn.get("role", "user")
+            content = sanitize_for_llm(turn.get("content", "")).strip()
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": sanitize_for_llm(user_message.strip())})
+        url = self._build_chat_url(base_url)
+
+        # Incremental parser for <thought>...</thought> inside content stream
+        open_tag = "<thought>"
+        close_tag = "</thought>"
+        in_thought = False
+        saw_thought_close = False
+        buf = ""
+
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                async with client.stream(
+                    "POST",
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                        "stream": True,
+                    },
+                ) as resp:
+                    if resp.status_code != 200:
+                        body = (await resp.aread()).decode("utf-8", errors="ignore")
+                        self._last_error = f"HTTP {resp.status_code}: {body[:200]}"
+                        return
+                    self._last_error = None
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except Exception:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        reasoning_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        if reasoning_piece:
+                            yield {"type": "thought_delta", "text": str(reasoning_piece)}
+                        piece = delta.get("content") or ""
+                        if not piece:
+                            continue
+                        if not enable_cot:
+                            yield {"type": "content_delta", "text": str(piece)}
+                            continue
+
+                        buf += str(piece)
+                        while buf:
+                            if in_thought:
+                                idx = buf.find(close_tag)
+                                if idx != -1:
+                                    if idx > 0:
+                                        yield {"type": "thought_delta", "text": buf[:idx]}
+                                    buf = buf[idx + len(close_tag):].lstrip("\r\n")
+                                    in_thought = False
+                                    saw_thought_close = True
+                                    continue
+                                # Hold back potential partial close tag
+                                safe_len = len(buf) - (len(close_tag) - 1)
+                                if safe_len > 0:
+                                    yield {"type": "thought_delta", "text": buf[:safe_len]}
+                                    buf = buf[safe_len:]
+                                break
+                            else:
+                                if not saw_thought_close:
+                                    stripped_lead = buf.lstrip()
+                                    if stripped_lead.startswith(open_tag):
+                                        lead_idx = buf.find(open_tag)
+                                        buf = buf[lead_idx + len(open_tag):].lstrip("\r\n")
+                                        in_thought = True
+                                        continue
+                                    if len(stripped_lead) < len(open_tag) and open_tag.startswith(stripped_lead):
+                                        # Might still be receiving <thought>
+                                        break
+                                    saw_thought_close = True
+                                yield {"type": "content_delta", "text": buf}
+                                buf = ""
+                    if buf:
+                        yield {"type": "thought_delta" if in_thought else "content_delta", "text": buf}
+        except Exception as exc:
+            self._last_error = str(exc)
+            return

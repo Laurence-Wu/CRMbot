@@ -552,6 +552,329 @@ def test_group_icon_and_persona_freedom():
     assert "Be direct" in p_show["reply"]
 
 
+def test_matrix_credentials_storage_masking_and_env_fallback(monkeypatch):
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    test_db = Database(Path(tmp.name))
+
+    # Initially unconfigured
+    creds_empty = test_db.get_group_matrix_credentials("hypit")
+    assert creds_empty["user_id"] == "" and creds_empty["access_token"] == ""
+
+    # Env fallback works when DB columns are blank
+    monkeypatch.setenv("MATRIX_HOMESERVER", "https://matrix.example.org/")
+    monkeypatch.setenv("MATRIX_BOT_HYPIT_USER_ID", "@hypit_bot:matrix.example.org")
+    monkeypatch.setenv("MATRIX_BOT_HYPIT_ACCESS_TOKEN", "syt_secret_env_token")
+    creds_env = test_db.get_group_matrix_credentials("hypit")
+    assert creds_env["homeserver"] == "https://matrix.example.org"
+    assert creds_env["user_id"] == "@hypit_bot:matrix.example.org"
+    assert creds_env["access_token"] == "syt_secret_env_token"
+
+    # DB overrides env and list_project_groups masks access_token
+    test_db.update_project_group(
+        "hypit",
+        matrix_homeserver="https://custom.matrix.org",
+        matrix_user_id="@hypit_db:custom.matrix.org",
+        matrix_access_token="syt_secret_db_token",
+    )
+    groups = test_db.list_project_groups()
+    hypit = next(g for g in groups if g["slug"] == "hypit")
+    assert hypit["matrix_configured"] is True
+    assert hypit["matrix_user_id"] == "@hypit_db:custom.matrix.org"
+    assert "syt_secret_db_token" not in str(hypit)
+
+
+def test_matrix_bot_connector_html_and_mocked_transport():
+    import asyncio
+    import httpx
+    from app.connectors.matrix_bot import MatrixBotConnector
+
+    html_out = MatrixBotConnector.__module__
+    assert html_out.endswith("matrix_bot")
+    from app.connectors.matrix_bot import markdown_to_matrix_html
+
+    rendered = markdown_to_matrix_html("**Title** `code`\n> quote line\n- item 1")
+    assert "<strong>Title</strong>" in rendered
+    assert "<code>code</code>" in rendered
+    assert "<blockquote>quote line</blockquote>" in rendered
+    assert "<li>item 1</li>" in rendered
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    test_db = Database(Path(tmp.name))
+    test_db.update_project_group(
+        "hypit",
+        matrix_homeserver="https://matrix.test",
+        matrix_user_id="@hypit:matrix.test",
+        matrix_access_token="syt_mock",
+    )
+    conn = MatrixBotConnector(test_db)
+    assert conn.is_configured("hypit") is True
+
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if "/send/m.room.message/" in str(request.url):
+            return httpx.Response(200, json={"event_id": "$evt123"})
+        if "/redact/" in str(request.url):
+            return httpx.Response(200, json={"event_id": "$redacted"})
+        return httpx.Response(200, json={"user_id": "@hypit:matrix.test"})
+
+    orig_async_client = httpx.AsyncClient
+
+    def patched_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return orig_async_client(*args, **kwargs)
+
+    import app.connectors.matrix_bot as mb_mod
+    prev_cls = mb_mod.httpx.AsyncClient
+    mb_mod.httpx.AsyncClient = patched_client
+    try:
+        async def _run():
+            s = await conn.send_message("hypit", "!room:test", "Hello **world**")
+            assert s["ok"] is True and s["event_id"] == "$evt123"
+            e = await conn.edit_message("hypit", "!room:test", "$evt123", "Edited text")
+            assert e["ok"] is True
+            r = await conn.redact_message("hypit", "!room:test", "$evt123")
+            assert r["ok"] is True
+        asyncio.run(_run())
+    finally:
+        mb_mod.httpx.AsyncClient = prev_cls
+    assert any("/send/m.room.message/" in u for _, u in calls)
+    assert any("/redact/" in u for _, u in calls)
+
+
+def test_llm_stream_agent_reply_parses_thought_tags_and_reasoning_content():
+    import asyncio
+    import json
+    import httpx
+    from app.llm import DeepSeekClient
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    test_db = Database(Path(tmp.name))
+    test_db.set_setting("deepseek_api_key", "sk-test-stream")
+    test_db.set_setting("deepseek_base_url", "https://mock.llm/v1")
+    test_db.set_setting("deepseek_model", "gpt-4.1-mini")
+    llm = DeepSeekClient(test_db)
+
+    sse_chunks = [
+        {"choices": [{"delta": {"reasoning_content": "Checking repo metrics. "}}]},
+        {"choices": [{"delta": {"content": "<thought>Prioritize open issues.</thought>"}}]},
+        {"choices": [{"delta": {"content": "Focus on "}}]},
+        {"choices": [{"delta": {"content": "video-shotcraft first."}}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(c)}\n\n" for c in sse_chunks) + "data: [DONE]\n\n"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse_body.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    orig_async_client = httpx.AsyncClient
+
+    def patched_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return orig_async_client(*args, **kwargs)
+
+    import app.llm as llm_mod
+    prev_cls = llm_mod.httpx.AsyncClient
+    llm_mod.httpx.AsyncClient = patched_client
+    events = []
+    try:
+        async def _collect():
+            async for ev in llm.stream_agent_reply("sys", "which repo?", context_text="ctx"):
+                events.append(ev)
+        asyncio.run(_collect())
+    finally:
+        llm_mod.httpx.AsyncClient = prev_cls
+
+    thoughts = "".join(e["text"] for e in events if e["type"] == "thought_delta")
+    contents = "".join(e["text"] for e in events if e["type"] == "content_delta")
+    assert "Checking repo metrics." in thoughts
+    assert "Prioritize open issues." in thoughts
+    assert "Focus on video-shotcraft first." in contents
+
+
+def test_streaming_slash_freeform_and_matrix_command():
+    import json
+
+    client = _make_client()
+
+    # /matrix status when unconfigured
+    m_st = client.post("/api/agent/command", json={"message": "/matrix status", "project_slug": "hypit"}).json()
+    assert m_st["ok"] is True and "NOT CONFIGURED" in m_st["reply"]
+
+    # /matrix unbind works cleanly
+    m_un = client.post("/api/agent/command", json={"message": "/matrix unbind", "project_slug": "hypit"}).json()
+    assert m_un["ok"] is True and "Cleared Matrix" in m_un["reply"]
+
+    # Stream trailing question behind /issues via SSE
+    with client.stream(
+        "POST",
+        "/api/agent/command/stream",
+        json={"message": "/issues summarize top bugs", "project_slug": "hypit"},
+    ) as resp:
+        assert resp.status_code == 200
+        raw = "".join(resp.iter_text())
+    evs = []
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            evs.append(json.loads(line[5:].strip()))
+    types = [e["type"] for e in evs]
+    assert "meta" in types
+    assert "step" in types
+    assert "done" in types
+    done_ev = next(e for e in evs if e["type"] == "done")
+    assert done_ev["reply"]
+
+    # Fuzzy suggestion on unknown command
+    typo = client.post("/api/agent/command", json={"message": "/matrx", "project_slug": "hypit"}).json()
+    assert "Did you mean" in typo["reply"] and "/matrix" in typo["reply"]
+
+
+def test_completions_endpoint_live_palette_and_cli_completer():
+    import asyncio
+    from prompt_toolkit.completion import CompleteEvent
+    from prompt_toolkit.document import Document
+    from app.agent_daemon import BeeperAgentDaemon
+    from app.cli import CRMBotCompleter
+    from app.command_room import CommandRoom
+    from app.connectors.beeper import BeeperConnector
+    from app.connectors.github_conn import GitHubConnector
+    from app.connectors.matrix_bot import MatrixBotConnector
+    from app.connectors.reddit_conn import RedditConnector
+    from app.engine import SignalEngine
+    from app.llm import DeepSeekClient
+    from app.memory import MemoryService
+
+    client = _make_client()
+    resp = client.get("/api/agent/completions", params={"prefix": "/re", "project_slug": "hypit"}).json()
+    assert resp["ok"] is True
+    inserts = [it["insert"] for it in resp["items"]]
+    assert "/repos" in inserts and "/resolve" in inserts
+
+    # CLI completer without network uses local fallback + bots/repos caches
+    comp = CRMBotCompleter(
+        "http://127.0.0.1:1",
+        lambda: "hypit",
+        bots_cache=[{"slug": "hypit", "name": "hypit", "icon": "⚡"}, {"slug": "vincentwei1021", "name": "vincentwei1021", "icon": "🐙"}],
+        repos_cache={"hypit": ["hypit/core", "hypit/cli"]},
+        remote_fetch=False,
+    )
+    c1 = list(comp.get_completions(Document("/re"), CompleteEvent()))
+    assert any(c.text == "/repos" for c in c1)
+    c2 = list(comp.get_completions(Document("/use v"), CompleteEvent()))
+    assert any(c.text == "vincentwei1021" for c in c2)
+    c3 = list(comp.get_completions(Document("/repos c"), CompleteEvent()))
+    assert any(c.text == "hypit/core" for c in c3)
+
+    # Live ephemeral Beeper palette lifecycle: draft '/re' -> posted -> cleared -> deleted
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    test_db = Database(Path(tmp.name))
+    test_db.update_project_group_rooms("hypit", demo_chat_id="!hypit-room:beeper.local")
+
+    draft_state = {"text": "<p>/re</p>"}
+    sent_msgs: list[str] = []
+    deleted_ids: list[str] = []
+
+    class StubBeeper(BeeperConnector):
+        async def get_chat(self, chat_id: str):
+            return {"id": chat_id, "draft": {"text": draft_state["text"]}}
+
+        async def send_message(self, chat_id: str, markdown_text: str):
+            sent_msgs.append(markdown_text)
+            return {"ok": True, "message_id": "msg-pal-1"}
+
+        async def resolve_message_id(self, chat_id: str, pending_id: str, **_kwargs):
+            return pending_id
+
+        async def delete_message(self, chat_id: str, message_id: str):
+            deleted_ids.append(message_id)
+            return {"ok": True}
+
+    llm = DeepSeekClient(test_db)
+    memory = MemoryService(test_db)
+    beeper = StubBeeper(test_db)
+    matrix_bot = MatrixBotConnector(test_db)
+    engine = SignalEngine(test_db, llm, memory, beeper, GitHubConnector(test_db), RedditConnector(test_db))
+    daemon = BeeperAgentDaemon(test_db, beeper, engine, CommandRoom(test_db, llm, memory, engine), matrix_bot=matrix_bot)
+
+    async def _run_palette():
+        r1 = await daemon.sync_live_command_palettes_once()
+        assert r1["updated"] == 1
+        assert len(sent_msgs) == 1 and "/repos" in sent_msgs[0]
+        draft_state["text"] = ""
+        r2 = await daemon.sync_live_command_palettes_once()
+        assert r2["cleared"] == 1
+        assert deleted_ids == ["msg-pal-1"]
+
+    asyncio.run(_run_palette())
+
+
+def test_bot_avatar_generation_and_icon_sync():
+    import asyncio
+    from app.agent_daemon import BeeperAgentDaemon
+    from app.avatar_gen import generate_bot_avatar
+    from app.command_room import CommandRoom
+    from app.connectors.beeper import BeeperConnector
+    from app.connectors.github_conn import GitHubConnector
+    from app.connectors.matrix_bot import MatrixBotConnector
+    from app.connectors.reddit_conn import RedditConnector
+    from app.engine import SignalEngine
+    from app.llm import DeepSeekClient
+    from app.memory import MemoryService
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_dir = Path(td)
+        png_main = generate_bot_avatar("hypit", "⚡", tmp_dir, variant="main")
+        png_gh = generate_bot_avatar("hypit", "⚡", tmp_dir, variant="github")
+        assert png_main.exists() and png_main.stat().st_size > 1000
+        assert png_gh.exists() and png_gh.stat().st_size > 1000
+
+        test_db = Database(tmp_dir / "test.db")
+        test_db.update_project_group_rooms(
+            "hypit",
+            demo_chat_id="!hypit-demo:beeper.local",
+            github_feed_chat_id="!hypit-gh:beeper.local",
+        )
+
+        applied_avatars: list[tuple[str, str]] = []
+        updated_titles: list[tuple[str, str]] = []
+
+        class StubBeeper(BeeperConnector):
+            async def set_room_avatar(self, chat_id: str, image_path: str):
+                applied_avatars.append((chat_id, image_path))
+                return {"ok": True, "chat_id": chat_id, "path": image_path}
+
+            async def update_room_title(self, chat_id: str, title: str):
+                updated_titles.append((chat_id, title))
+                return {"ok": True}
+
+        llm = DeepSeekClient(test_db)
+        memory = MemoryService(test_db)
+        beeper = StubBeeper(test_db)
+        matrix_bot = MatrixBotConnector(test_db)
+        engine = SignalEngine(test_db, llm, memory, beeper, GitHubConnector(test_db), RedditConnector(test_db))
+        daemon = BeeperAgentDaemon(test_db, beeper, engine, CommandRoom(test_db, llm, memory, engine), matrix_bot=matrix_bot)
+
+        async def _run():
+            res = await daemon.sync_bot_avatar("hypit", update_titles=True)
+            assert res["ok"] is True
+            assert Path(res["main_avatar"]).exists()
+            assert Path(res["github_avatar"]).exists()
+            assert len(applied_avatars) == 2
+            assert ("!hypit-demo:beeper.local", "⚡ hypit") in updated_titles
+
+            reply = await daemon.execute_chat_command("/icon 🚀", project_slug="hypit")
+            assert "🚀" in reply
+            assert test_db.get_project_group("hypit")["icon"] == "🚀"
+            assert ("!hypit-demo:beeper.local", "🚀 hypit") in updated_titles
+
+        asyncio.run(_run())
+
+
+
 
 
 

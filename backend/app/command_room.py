@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, AsyncIterator
 
 from .db import Database, utcnow_iso
 from .engine import SignalEngine
@@ -102,11 +102,39 @@ class CommandRoom:
                 lines.append(f"- [{m['triage_pool']}] {m['source_type']} | {m['author_display']} | {m['title']} | {m['url']}")
         return "\n".join(lines)
 
-    async def handle_command(self, text: str, project_slug: str | None = None) -> dict[str, Any]:
-        cmd = text.strip()
-        slug = (project_slug or self.db.get_active_project_group().get("slug") or "hypit").strip().lower()
-        self._log("user", cmd, project_slug=slug)
+    def _build_agent_prompt_and_history(
+        self, slug: str, extra_context: str = ""
+    ) -> tuple[dict[str, Any], dict[str, Any], str, str, list[dict[str, str]]]:
+        group = self.db.get_project_group(slug) or self.db.get_active_project_group()
+        briefing = self.engine.get_daily_briefing(project_slug=slug)
+        ctx_text = self.build_project_context(slug)
+        if extra_context.strip():
+            ctx_text = f"{ctx_text}\n\n[Command Live Data]\n{extra_context.strip()}"
+        recent_turns = self.get_history(limit=7, project_slug=slug)[:-1]
+        history_msgs = [
+            {"role": h["role"], "content": h["message"][:500]}
+            for h in recent_turns
+            if h.get("role") in ("user", "assistant") and h.get("message")
+        ]
+        custom_persona = (group.get("persona") or "").strip()
+        persona_block = (
+            f"Custom Persona & Freedom Directives: {custom_persona} "
+            if custom_persona
+            else "Act as an autonomous, sharp co-founder and technical collaborator with full freedom to reason, synthesize patterns, brainstorm solutions, draft replies, and proactively recommend next steps. "
+        )
+        system_prompt = (
+            f"You are {group.get('icon') or '🤖'} {group.get('name', slug)} ({group.get('description', '')}), an autonomous Signal-First Beeper Agent running natively inside Beeper Desktop. "
+            f"{persona_block}"
+            "Be concise, natural, and high-signal (avoid walls of text; use clean bullets when helpful). "
+            "Use the live project context, command live data, and conversation history freely to answer questions, analyze repos/PRs/issues, compare tradeoffs, or draft messages. "
+            "When citing project signals, stay grounded in objective facts (stars, diff stats, issue counts, independent authors, channels) rather than inventing fake priority scores. "
+            "When a slash command would help the user inspect or act, mention it naturally (e.g. `/repos`, `/prs`, `/issues`, `/topic <id>`, `/draft <id> adopt`, `/sync`, `/persona`, `/icon`, `/matrix`, `/help`). "
+            "Match the user's language (English or Chinese)."
+        )
+        return group, briefing, system_prompt, ctx_text, history_msgs
 
+    def _try_deterministic_intent(self, cmd: str, slug: str) -> dict[str, Any] | None:
+        """Handle structured local intents (watch user, rules, merge/split, close-loop, preflight)."""
         # 1. Watch user: 把 @xxx 设为重点关注
         watch_match = re.search(r"(?:把|将)?\s*(@?[A-Za-z0-9_\-\.\u4e00-\u9fff]+)\s*(?:设为|加入|标记为)?(?:重点关注|VIP|核心关注)", cmd)
         if watch_match:
@@ -208,32 +236,119 @@ class CommandRoom:
             self._log("assistant", reply, "preflight_check", payload, project_slug=slug)
             return {"intent": "preflight_check", "reply": reply, "payload": payload}
 
-        # 7. Interactive conversation via agent_01 LLM with recent room turns & live project context
-        group = self.db.get_project_group(slug) or self.db.get_active_project_group()
-        briefing = self.engine.get_daily_briefing(project_slug=slug)
-        ctx_text = self.build_project_context(slug)
-        recent_turns = self.get_history(limit=7, project_slug=slug)[:-1]
-        history_msgs = [
-            {"role": h["role"], "content": h["message"][:500]}
-            for h in recent_turns
-            if h.get("role") in ("user", "assistant") and h.get("message")
-        ]
-        custom_persona = (group.get("persona") or "").strip()
-        persona_block = (
-            f"Custom Persona & Freedom Directives: {custom_persona} "
-            if custom_persona
-            else "Act as an autonomous, sharp co-founder and technical collaborator with full freedom to reason, synthesize patterns, brainstorm solutions, draft replies, and proactively recommend next steps. "
+        return None
+
+    async def stream_handle_command(
+        self,
+        text: str,
+        project_slug: str | None = None,
+        *,
+        extra_context: str = "",
+        step_label: str = "",
+        enable_cot: bool = True,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream step updates, CoT reasoning deltas, and answer chunks for Beeper / SSE clients."""
+        cmd = text.strip()
+        slug = (project_slug or self.db.get_active_project_group().get("slug") or "hypit").strip().lower()
+        self._log("user", cmd, project_slug=slug)
+
+        if not extra_context.strip():
+            det = self._try_deterministic_intent(cmd, slug)
+            if det is not None:
+                yield {"type": "step", "text": f"Executed `{det['intent']}`"}
+                yield {"type": "content_delta", "text": det["reply"]}
+                yield {
+                    "type": "done",
+                    "intent": det["intent"],
+                    "thought": "",
+                    "reply": det["reply"],
+                    "payload": det["payload"],
+                }
+                return
+
+        group, briefing, system_prompt, ctx_text, history_msgs = self._build_agent_prompt_and_history(
+            slug, extra_context=extra_context
+        )
+        yield {"type": "step", "text": step_label or f"Thinking with {self.llm.get_provider_name()}…"}
+
+        thought_parts: list[str] = []
+        content_parts: list[str] = []
+        async for chunk in self.llm.stream_agent_reply(
+            system_prompt=system_prompt,
+            user_message=cmd,
+            context_text=ctx_text,
+            history=history_msgs,
+            enable_cot=enable_cot,
+        ):
+            ctype = chunk.get("type")
+            delta = chunk.get("text") or ""
+            if not delta:
+                continue
+            if ctype == "thought_delta":
+                thought_parts.append(delta)
+                yield {"type": "thought_delta", "text": delta}
+            elif ctype == "content_delta":
+                content_parts.append(delta)
+                yield {"type": "content_delta", "text": delta}
+
+        thought_text = "".join(thought_parts).strip()
+        reply_text = "".join(content_parts).strip()
+        used_llm = bool(reply_text)
+
+        if not reply_text:
+            # Fallback to non-streaming call or concise summary if stream yielded nothing
+            llm_reply = await self.llm.chat_agent_reply(
+                system_prompt=system_prompt,
+                user_message=cmd,
+                context_text=ctx_text,
+                history=history_msgs,
+            )
+            if llm_reply:
+                used_llm = True
+                reply_text = llm_reply
+                yield {"type": "content_delta", "text": reply_text}
+            else:
+                reply_text = (
+                    f"`[{group.get('name', slug)}]`: {briefing['scanned_total']} scanned · "
+                    f"{briefing['active_topics_count']} active topics · {briefing['noise_blocked']} noise blocked. "
+                    "Send `/help` for commands or ask about specific repos/PRs/issues."
+                )
+                yield {"type": "content_delta", "text": reply_text}
+
+        payload = {
+            "type": "general",
+            "project_slug": slug,
+            "llm_provider": self.llm.get_provider_name() if used_llm else "rules_fallback",
+            "has_cot": bool(thought_text),
+            "briefing_summary": {"scanned": briefing["scanned_total"], "active_topics": briefing["active_topics_count"]},
+        }
+        self._log("assistant", reply_text, "general", payload, project_slug=slug)
+        yield {
+            "type": "done",
+            "intent": "general",
+            "thought": thought_text,
+            "reply": reply_text,
+            "payload": payload,
+        }
+
+    async def handle_command(
+        self, text: str, project_slug: str | None = None, *, extra_context: str = ""
+    ) -> dict[str, Any]:
+        cmd = text.strip()
+        slug = (project_slug or self.db.get_active_project_group().get("slug") or "hypit").strip().lower()
+        self._log("user", cmd, project_slug=slug)
+
+        if not extra_context.strip():
+            det = self._try_deterministic_intent(cmd, slug)
+            if det is not None:
+                return det
+
+        # Interactive conversation via agent_01 LLM with recent room turns & live project context
+        group, briefing, system_prompt, ctx_text, history_msgs = self._build_agent_prompt_and_history(
+            slug, extra_context=extra_context
         )
         llm_reply = await self.llm.chat_agent_reply(
-            system_prompt=(
-                f"You are {group.get('icon') or '🤖'} {group.get('name', slug)} ({group.get('description', '')}), an autonomous Signal-First Beeper Agent running natively inside Beeper Desktop. "
-                f"{persona_block}"
-                "Be concise, natural, and high-signal (avoid walls of text; use clean bullets when helpful). "
-                "Use the live project context and conversation history freely to answer questions, analyze repos/PRs/issues, compare tradeoffs, or draft messages. "
-                "When citing project signals, stay grounded in objective facts (stars, diff stats, issue counts, independent authors, channels) rather than inventing fake priority scores. "
-                "When a slash command would help the user inspect or act, mention it naturally (e.g. `/repos`, `/prs`, `/issues`, `/topic <id>`, `/draft <id> adopt`, `/sync`, `/persona`, `/icon`, `/help`). "
-                "Match the user's language (English or Chinese)."
-            ),
+            system_prompt=system_prompt,
             user_message=cmd,
             context_text=ctx_text,
             history=history_msgs,

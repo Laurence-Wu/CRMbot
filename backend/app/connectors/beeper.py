@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import secrets
@@ -451,6 +452,47 @@ class BeeperConnector:
             return {"ok": True, "tag": clean_tag, "room_id": room_id}
         return {"ok": False, "message": f"设置分组标签失败: HTTP {resp.status_code}"}
 
+    async def set_room_avatar(self, chat_id: str, image_path: str) -> dict[str, Any]:
+        """Upload/apply a local PNG avatar image to a Beeper room via PATCH /v1/chats/{chatID}."""
+        if not self._token() or not chat_id or not image_path:
+            return {"ok": False, "message": "Missing Beeper token, chat_id, or image_path"}
+        from pathlib import Path
+
+        p = Path(image_path).expanduser().resolve()
+        if not p.exists():
+            return {"ok": False, "message": f"Avatar image not found: {p}"}
+        base = self._base_url()
+        encoded_id = quote(chat_id, safe="")
+        try:
+            async with self._client(timeout=10.0) as client:
+                resp = await client.patch(
+                    f"{base}/v1/chats/{encoded_id}",
+                    headers={**self._headers(), "Content-Type": "application/json"},
+                    json={"imgURL": str(p)},
+                )
+            if resp.status_code in (200, 204):
+                return {"ok": True, "chat_id": chat_id, "path": str(p)}
+            return {"ok": False, "status_code": resp.status_code, "message": resp.text[:160]}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
+
+    async def update_room_title(self, chat_id: str, title: str) -> dict[str, Any]:
+        """Update a Beeper room title via PATCH /v1/chats/{chatID}."""
+        if not self._token() or not chat_id or not title:
+            return {"ok": False}
+        base = self._base_url()
+        encoded_id = quote(chat_id, safe="")
+        try:
+            async with self._client(timeout=8.0) as client:
+                resp = await client.patch(
+                    f"{base}/v1/chats/{encoded_id}",
+                    headers={**self._headers(), "Content-Type": "application/json"},
+                    json={"title": title},
+                )
+            return {"ok": resp.status_code in (200, 204), "status_code": resp.status_code}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
+
     async def ensure_dedicated_room(
         self,
         *,
@@ -461,6 +503,7 @@ class BeeperConnector:
         existing_chat_id: str | None = None,
         tag: str | None = None,
         save_setting: bool = True,
+        avatar_path: str | None = None,
     ) -> dict[str, Any]:
         """Find or create a dedicated isolated Beeper Matrix room (never touches external Discord/X contacts)."""
         if not self._token():
@@ -490,6 +533,8 @@ class BeeperConnector:
                         self.db.set_setting(setting_key, cid)
                     if tag:
                         await self.tag_room(cid, tag)
+                    if avatar_path:
+                        await self.set_room_avatar(cid, avatar_path)
                     return {
                         "ok": True,
                         "created": False,
@@ -507,6 +552,8 @@ class BeeperConnector:
                         self.db.set_setting(setting_key, cid)
                     if tag:
                         await self.tag_room(cid, tag)
+                    if avatar_path:
+                        await self.set_room_avatar(cid, avatar_path)
                     return {
                         "ok": True,
                         "created": False,
@@ -542,6 +589,9 @@ class BeeperConnector:
         if tag:
             await self.tag_room(room_id, tag)
 
+        if avatar_path:
+            await self.set_room_avatar(room_id, avatar_path)
+
         if welcome_message:
             await self.send_message(room_id, welcome_message)
 
@@ -570,11 +620,14 @@ class BeeperConnector:
             )
         if resp.status_code in (200, 201):
             data = resp.json() if resp.content else {}
+            pending_id = str(data.get("pendingMessageID") or "")
+            confirmed_id = str(data.get("messageID") or data.get("id") or "")
             return {
                 "ok": True,
                 "simulated": False,
-                "message_id": data.get("pendingMessageID") or data.get("messageID") or data.get("id", ""),
-                "chat_id": chat_id,
+                "message_id": confirmed_id or pending_id,
+                "pending_message_id": pending_id,
+                "chat_id": str(data.get("chatID") or chat_id),
                 "message": "已实时推送至 Beeper 专属会话",
             }
         return {
@@ -582,6 +635,167 @@ class BeeperConnector:
             "simulated": False,
             "message": f"推送至 Beeper 失败: HTTP {resp.status_code} {resp.text[:160]}",
         }
+
+    async def resolve_message_id(
+        self, chat_id: str, pending_or_id: str, *, retries: int = 5, delay_sec: float = 0.25
+    ) -> str:
+        """Resolve a Beeper pendingMessageID into its confirmed message id for reliable in-place editing."""
+        if not self._token() or not chat_id or not pending_or_id:
+            return pending_or_id
+        base = self._base_url()
+        encoded_chat = quote(chat_id, safe="")
+        encoded_msg = quote(pending_or_id, safe="")
+        for attempt in range(max(1, retries)):
+            try:
+                async with self._client(timeout=5.0) as client:
+                    resp = await client.get(
+                        f"{base}/v1/chats/{encoded_chat}/messages/{encoded_msg}",
+                        headers=self._headers(),
+                    )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    resolved = str(data.get("id") or data.get("messageID") or "")
+                    if resolved:
+                        return resolved
+            except Exception:
+                pass
+            if attempt < retries - 1:
+                await asyncio.sleep(delay_sec)
+        return pending_or_id
+
+    async def edit_message(self, chat_id: str, message_id: str, markdown_text: str) -> dict[str, Any]:
+        """Edit an existing Beeper message in place (used for live thinking animation & streaming)."""
+        if not self._token() or not chat_id or not message_id:
+            return {"ok": False, "simulated": True, "message": "缺少 Beeper token / chat_id / message_id"}
+        base = self._base_url()
+        encoded_chat = quote(chat_id, safe="")
+        target_id = message_id
+        try:
+            async with self._client(timeout=10.0) as client:
+                resp = await client.put(
+                    f"{base}/v1/chats/{encoded_chat}/messages/{quote(target_id, safe='')}",
+                    headers={**self._headers(), "Content-Type": "application/json"},
+                    json={"text": markdown_text},
+                )
+                if resp.status_code == 404:
+                    resolved = await self.resolve_message_id(chat_id, target_id, retries=3, delay_sec=0.2)
+                    if resolved and resolved != target_id:
+                        target_id = resolved
+                        resp = await client.put(
+                            f"{base}/v1/chats/{encoded_chat}/messages/{quote(target_id, safe='')}",
+                            headers={**self._headers(), "Content-Type": "application/json"},
+                            json={"text": markdown_text},
+                        )
+            if resp.status_code in (200, 201, 204):
+                data = resp.json() if resp.content else {}
+                return {"ok": True, "message_id": str(data.get("id") or data.get("messageID") or target_id)}
+            return {"ok": False, "message": f"HTTP {resp.status_code}: {resp.text[:140]}"}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
+
+    async def add_reaction(self, chat_id: str, message_id: str, reaction_key: str = "👀") -> dict[str, Any]:
+        """Add an instant emoji reaction (e.g. 👀) to acknowledge a user message."""
+        if not self._token() or not chat_id or not message_id:
+            return {"ok": False}
+        base = self._base_url()
+        encoded_chat = quote(chat_id, safe="")
+        encoded_msg = quote(message_id, safe="")
+        try:
+            async with self._client(timeout=6.0) as client:
+                resp = await client.post(
+                    f"{base}/v1/chats/{encoded_chat}/messages/{encoded_msg}/reactions",
+                    headers={**self._headers(), "Content-Type": "application/json"},
+                    json={"reactionKey": reaction_key},
+                )
+            return {"ok": resp.status_code in (200, 201, 204)}
+        except Exception:
+            return {"ok": False}
+
+    async def remove_reaction(self, chat_id: str, message_id: str, reaction_key: str = "👀") -> dict[str, Any]:
+        if not self._token() or not chat_id or not message_id:
+            return {"ok": False}
+        base = self._base_url()
+        encoded_chat = quote(chat_id, safe="")
+        encoded_msg = quote(message_id, safe="")
+        encoded_key = quote(reaction_key, safe="")
+        try:
+            async with self._client(timeout=6.0) as client:
+                resp = await client.delete(
+                    f"{base}/v1/chats/{encoded_chat}/messages/{encoded_msg}/reactions/{encoded_key}",
+                    headers=self._headers(),
+                )
+            return {"ok": resp.status_code in (200, 204)}
+        except Exception:
+            return {"ok": False}
+
+    async def invite_matrix_user(self, room_id: str, matrix_user_id: str) -> dict[str, Any]:
+        """Invite a separate Matrix bot account into a Beeper Matrix room so it replies on the left."""
+        if not self._token() or not room_id or not matrix_user_id:
+            return {"ok": False, "message": "Missing Beeper token, room_id, or matrix_user_id"}
+        base = self._base_url()
+        encoded_room = quote(room_id, safe="")
+        try:
+            async with self._client(timeout=10.0) as client:
+                resp = await client.post(
+                    f"{base}/_matrix/client/v3/rooms/{encoded_room}/invite",
+                    headers={**self._headers(), "Content-Type": "application/json"},
+                    json={"user_id": matrix_user_id.strip()},
+                )
+            if resp.status_code in (200, 201, 204):
+                return {"ok": True, "message": f"Invited {matrix_user_id} to room"}
+            return {
+                "ok": False,
+                "message": (
+                    f"Beeper Local API returned HTTP {resp.status_code} for Matrix invite. "
+                    f"Invite `{matrix_user_id}` directly in Beeper Desktop room settings."
+                ),
+            }
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
+
+    async def get_chat(self, chat_id: str) -> dict[str, Any] | None:
+        """Fetch chat metadata including live composer `draft` text."""
+        if not self._token() or not chat_id:
+            return None
+        base = self._base_url()
+        encoded_id = quote(chat_id, safe="")
+        try:
+            async with self._client(timeout=5.0) as client:
+                resp = await client.get(
+                    f"{base}/v1/chats/{encoded_id}",
+                    headers=self._headers(),
+                )
+            if resp.status_code == 200 and resp.content:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    async def delete_message(self, chat_id: str, message_id: str) -> dict[str, Any]:
+        """Delete a message by ID (resolving pendingMessageID if needed)."""
+        if not self._token() or not chat_id or not message_id:
+            return {"ok": False}
+        base = self._base_url()
+        encoded_chat = quote(chat_id, safe="")
+        target_id = message_id
+        try:
+            async with self._client(timeout=8.0) as client:
+                resp = await client.delete(
+                    f"{base}/v1/chats/{encoded_chat}/messages/{quote(target_id, safe='')}",
+                    headers=self._headers(),
+                )
+                if resp.status_code in (400, 404):
+                    resolved = await self.resolve_message_id(chat_id, target_id, retries=3, delay_sec=0.2)
+                    if resolved and resolved != target_id:
+                        target_id = resolved
+                        resp = await client.delete(
+                            f"{base}/v1/chats/{encoded_chat}/messages/{quote(target_id, safe='')}",
+                            headers=self._headers(),
+                        )
+            return {"ok": resp.status_code in (200, 202, 204), "message_id": target_id}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
 
     async def focus_chat(self, chat_id: str, draft_text: str | None = None) -> dict[str, Any]:
         """Focus Beeper Desktop UI onto a specific chat (and optionally pre-fill draft)."""

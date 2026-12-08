@@ -25,10 +25,13 @@ fi
 "$BACKEND_DIR/.venv/bin/pip" install -q --upgrade pip
 "$BACKEND_DIR/.venv/bin/pip" install -q -r "$BACKEND_DIR/requirements.txt"
 
+chmod +x "$ROOT_DIR/start.sh" "$ROOT_DIR/chat.sh" "$ROOT_DIR/install.sh" 2>/dev/null || true
+
 echo "[3/3] Verifying installation with pytest..."
 (cd "$BACKEND_DIR" && PYTHONPATH=. .venv/bin/pytest -q)
 
 echo ""
 echo "Install complete!"
 echo "  Headless Beeper mode : ./start.sh --headless"
+echo "  Interactive CLI chat : ./chat.sh  (or ./start.sh --chat)"
 echo "  Full mode (with UI)  : ./start.sh"

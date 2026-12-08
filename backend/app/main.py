@@ -6,14 +6,16 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .agent_daemon import BeeperAgentDaemon
+from .avatar_gen import generate_bot_avatar
 from .command_room import CommandRoom
 from .connectors.beeper import BeeperConnector
 from .connectors.discord_conn import DiscordConnector
 from .connectors.github_conn import GitHubConnector
+from .connectors.matrix_bot import MatrixBotConnector
 from .connectors.reddit_conn import RedditConnector
 from .connectors.x_conn import XPublicConnector
 from .db import Database, db, utcnow_iso
@@ -139,18 +141,27 @@ class BeeperFocusRequest(BaseModel):
     draft_text: str | None = None
 
 
+class MatrixIdentityRequest(BaseModel):
+    homeserver: str = ""
+    user_id: str = ""
+    access_token: str = ""
+    join_room: bool = True
+    invite_via_beeper: bool = False
+
+
 def create_app(database: Database | None = None) -> FastAPI:
     store = database or db
     llm = DeepSeekClient(store)
     memory = MemoryService(store)
     beeper = BeeperConnector(store)
+    matrix_bot = MatrixBotConnector(store)
     github = GitHubConnector(store)
     reddit = RedditConnector(store)
     x_public = XPublicConnector(store)
     discord = DiscordConnector(store)
     engine = SignalEngine(store, llm, memory, beeper, github, reddit, x_public=x_public, discord=discord)
     command_room = CommandRoom(store, llm, memory, engine)
-    agent_daemon = BeeperAgentDaemon(store, beeper, engine, command_room)
+    agent_daemon = BeeperAgentDaemon(store, beeper, engine, command_room, matrix_bot=matrix_bot)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -294,6 +305,10 @@ def create_app(database: Database | None = None) -> FastAPI:
         _, _, model = llm.get_config()
         llm_label = f"{llm.get_provider_name()} / {model}"
 
+        avatar_dir = store.db_path.parent / "avatars"
+        main_png = generate_bot_avatar(slug, icon, avatar_dir, variant="main")
+        gh_png = generate_bot_avatar(slug, icon, avatar_dir, variant="github")
+
         demo_res = await beeper.ensure_dedicated_room(
             title=demo_title,
             topic=f"{icon} {group_name} — Signal-First Beeper Agent ({llm_label} · Safe-by-Default).",
@@ -301,6 +316,7 @@ def create_app(database: Database | None = None) -> FastAPI:
             tag=tag,
             existing_chat_id=group.get("demo_chat_id", ""),
             welcome_message=agent_daemon.build_welcome_guide(group_name, slug, tag, llm_label, icon=icon),
+            avatar_path=str(main_png),
         )
         gh_res = await beeper.ensure_dedicated_room(
             title=gh_title,
@@ -309,6 +325,7 @@ def create_app(database: Database | None = None) -> FastAPI:
             tag=tag,
             existing_chat_id=group.get("github_feed_chat_id", ""),
             welcome_message=f"🐙 **[{group_name}] GitHub Feed** (quiet by default · run `/notify on` in Command Room to enable auto-push).",
+            avatar_path=str(gh_png),
         )
         updated_group = group
         if slug in all_groups:
@@ -344,6 +361,12 @@ def create_app(database: Database | None = None) -> FastAPI:
             "results": results,
             "groups": store.list_project_groups(),
         }
+
+    @app.post("/api/beeper/rooms/avatars")
+    async def sync_beeper_room_avatars(project_slug: str | None = Query(None)) -> dict[str, Any]:
+        if project_slug:
+            return await agent_daemon.sync_bot_avatar(project_slug)
+        return await agent_daemon.sync_all_bot_avatars()
 
     # ---- Project Groups (hypit + extensible projects) ----
     @app.get("/api/groups")
@@ -396,6 +419,57 @@ def create_app(database: Database | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/groups/{slug}/matrix")
+    async def configure_group_matrix_identity(slug: str, body: MatrixIdentityRequest) -> dict[str, Any]:
+        group = store.get_project_group(slug)
+        if not group:
+            raise HTTPException(status_code=404, detail=f"Project group not found: {slug}")
+        hs = (body.homeserver or "").strip().rstrip("/")
+        if hs and not hs.startswith("http"):
+            hs = f"https://{hs}"
+        uid = (body.user_id or "").strip()
+        tok = (body.access_token or "").strip()
+        store.update_project_group(
+            slug,
+            matrix_homeserver=hs,
+            matrix_user_id=uid,
+            matrix_access_token=tok,
+        )
+        if not (hs and uid and tok):
+            return {
+                "ok": True,
+                "project_slug": slug,
+                "matrix_configured": False,
+                "message": "Cleared Matrix identity; bot reverted to Beeper Local API.",
+            }
+        verify = await matrix_bot.verify_identity(slug)
+        invite_results: dict[str, Any] = {}
+        join_results: dict[str, Any] = {}
+        if verify.get("ok"):
+            ic = (group.get("icon") or "🤖").strip()
+            await matrix_bot.set_display_name(slug, f"{ic} {group.get('name') or slug}")
+            try:
+                main_png = generate_bot_avatar(slug, ic, store.db_path.parent / "avatars", variant="main")
+                await matrix_bot.set_avatar_from_file(slug, main_png)
+            except Exception:
+                pass
+            rooms = [r for r in (group.get("demo_chat_id"), group.get("github_feed_chat_id")) if r]
+            for rid in rooms:
+                if body.invite_via_beeper:
+                    invite_results[rid] = await beeper.invite_matrix_user(rid, uid)
+                if body.join_room:
+                    join_results[rid] = await matrix_bot.join_room(slug, rid)
+        return {
+            "ok": bool(verify.get("ok")),
+            "project_slug": slug,
+            "matrix_configured": matrix_bot.is_configured(slug),
+            "homeserver": hs,
+            "user_id": verify.get("user_id", uid),
+            "verify": verify,
+            "invites": invite_results,
+            "joins": join_results,
+        }
 
     @app.post("/api/beeper/github-feed/push")
     async def beeper_push_github_feed(body: BeeperGitHubFeedPushRequest) -> dict[str, Any]:
@@ -659,6 +733,67 @@ def create_app(database: Database | None = None) -> FastAPI:
     async def run_agent_slash_command(body: CommandRequest) -> dict[str, Any]:
         reply = await agent_daemon.execute_chat_command(body.message, project_slug=body.project_slug)
         return {"ok": True, "project_slug": body.project_slug or store.get_active_project_group().get("slug"), "reply": reply}
+
+    @app.get("/api/agent/completions")
+    async def get_agent_completions(
+        prefix: str = Query("/"),
+        project_slug: str | None = Query(None),
+    ) -> dict[str, Any]:
+        slug = project_slug or store.get_active_project_group().get("slug")
+        comp = agent_daemon.get_completions(prefix, project_slug=slug)
+        p = "\\" if (prefix or "").strip().startswith("\\") else "/"
+        items: list[dict[str, str]] = []
+        has_space = " " in (prefix or "").lstrip()
+        if has_space and comp.get("subcommands"):
+            for s in comp["subcommands"]:
+                val = str(s.get("value") or "")
+                items.append({"insert": val, "display": val, "desc": str(s.get("desc") or "")})
+        else:
+            for c in comp.get("commands") or []:
+                items.append(
+                    {
+                        "insert": str(c.get("command") or f"{p}{c.get('name', '')}"),
+                        "display": f"{p}{c.get('usage') or c.get('name', '')}",
+                        "desc": f"[{c.get('category', '')}] {c.get('desc', '')}".strip(),
+                    }
+                )
+        return {"ok": True, **comp, "items": items}
+
+    @app.post("/api/daemon/palettes/sync")
+    async def sync_live_palettes() -> dict[str, Any]:
+        res = await agent_daemon.sync_live_command_palettes_once()
+        return {"ok": True, **res}
+
+    @app.post("/api/agent/command/stream")
+    async def stream_agent_slash_command(body: CommandRequest) -> StreamingResponse:
+        group = (
+            store.get_project_group(body.project_slug)
+            if body.project_slug
+            else store.get_active_project_group()
+        ) or store.get_active_project_group()
+        slug = group["slug"]
+
+        async def _event_stream():
+            meta = {
+                "type": "meta",
+                "project_slug": slug,
+                "group_name": group.get("name") or slug,
+                "icon": group.get("icon") or "🤖",
+                "transport": "matrix" if matrix_bot.is_configured(slug) else "beeper",
+            }
+            yield f"data: {json.dumps(meta, ensure_ascii=False)}\n\n"
+            try:
+                async for ev in agent_daemon.stream_execute_chat_command(body.message, project_slug=slug):
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                err_ev = {"type": "done", "reply": f"🤖 Error: {exc}", "thought": ""}
+                yield f"data: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     return app
 
