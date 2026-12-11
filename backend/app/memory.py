@@ -14,15 +14,17 @@ class MemoryService:
         self.db = database
 
     # ---- Procedural Memory ----
-    def list_rules(self, include_history: bool = True) -> list[dict[str, Any]]:
+    def list_rules(self, include_history: bool = True, *, project_slug: str = "hypit") -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             if include_history:
                 rows = conn.execute(
-                    "SELECT * FROM procedural_rules ORDER BY created_at DESC, id DESC"
+                    "SELECT * FROM procedural_rules WHERE project_slug = ? ORDER BY created_at DESC, id DESC",
+                    (project_slug,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM procedural_rules WHERE status = 'active' ORDER BY id ASC"
+                    "SELECT * FROM procedural_rules WHERE project_slug = ? AND status = 'active' ORDER BY id ASC",
+                    (project_slug,),
                 ).fetchall()
         return [self._rule_row(r) for r in rows]
 
@@ -41,6 +43,7 @@ class MemoryService:
         pattern_keywords: list[str],
         explicit_command: bool = False,
         created_by: str = "founder",
+        project_slug: str = "hypit",
     ) -> dict[str, Any]:
         """Promotion Gate: single implicit correction creates/increments candidate; reaching threshold OR explicit founder command promotes to active versioned rule with Diff."""
         now = utcnow_iso()
@@ -48,13 +51,14 @@ class MemoryService:
         clean_key = re.sub(r"[^a-z0-9_]+", "_", rule_key.lower()).strip("_") or f"rule_{abs(hash(title)) % 10000}"
 
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 """
                 SELECT * FROM procedural_rules
-                WHERE rule_key = ? AND status IN ('active', 'candidate')
+                WHERE project_slug = ? AND rule_key = ? AND status IN ('active', 'candidate')
                 ORDER BY version DESC, id DESC LIMIT 1
                 """,
-                (clean_key,),
+                (project_slug, clean_key),
             ).fetchone()
 
             if existing and existing["status"] == "candidate" and not explicit_command:
@@ -108,11 +112,12 @@ class MemoryService:
             cur = conn.execute(
                 """
                 INSERT INTO procedural_rules
-                (rule_key, version, rule_type, title, rule_text, pattern_keywords_json,
+                (project_slug, rule_key, version, rule_type, title, rule_text, pattern_keywords_json,
                  status, correction_count, promotion_threshold, diff_summary, previous_version_id, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    project_slug,
                     clean_key,
                     next_version,
                     rule_type,
@@ -131,10 +136,10 @@ class MemoryService:
             row = conn.execute("SELECT * FROM procedural_rules WHERE id = ?", (cur.lastrowid,)).fetchone()
             return {"promoted": status == "active", "rule": self._rule_row(row)}
 
-    def promote_rule(self, rule_id: int) -> dict[str, Any]:
+    def promote_rule(self, rule_id: int, *, project_slug: str | None = None) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM procedural_rules WHERE id = ?", (rule_id,)).fetchone()
-            if not row:
+            if not row or (project_slug is not None and row["project_slug"] != project_slug):
                 raise ValueError("Rule not found")
             conn.execute(
                 "UPDATE procedural_rules SET status = 'active', diff_summary = ? WHERE id = ?",
@@ -143,20 +148,21 @@ class MemoryService:
             updated = conn.execute("SELECT * FROM procedural_rules WHERE id = ?", (rule_id,)).fetchone()
             return self._rule_row(updated)
 
-    def rollback_rule(self, rule_id: int) -> dict[str, Any]:
+    def rollback_rule(self, rule_id: int, *, project_slug: str | None = None) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM procedural_rules WHERE id = ?", (rule_id,)).fetchone()
-            if not row:
+            if not row or (project_slug is not None and row["project_slug"] != project_slug):
                 raise ValueError("Rule not found")
             conn.execute("UPDATE procedural_rules SET status = 'rolled_back' WHERE id = ?", (rule_id,))
             restored = None
             if row["previous_version_id"]:
                 conn.execute(
-                    "UPDATE procedural_rules SET status = 'active' WHERE id = ?",
-                    (row["previous_version_id"],),
+                    "UPDATE procedural_rules SET status = 'active' WHERE id = ? AND project_slug = ?",
+                    (row["previous_version_id"], row["project_slug"]),
                 )
                 prev = conn.execute(
-                    "SELECT * FROM procedural_rules WHERE id = ?", (row["previous_version_id"],)
+                    "SELECT * FROM procedural_rules WHERE id = ? AND project_slug = ?",
+                    (row["previous_version_id"], row["project_slug"]),
                 ).fetchone()
                 if prev:
                     restored = self._rule_row(prev)
@@ -170,12 +176,15 @@ class MemoryService:
         handle: str,
         display_name: str,
         role_badges: list[str] | None = None,
+        *,
+        project_slug: str = "hypit",
     ) -> int:
         norm_handle = handle.strip().lower()
         norm_channel = channel.strip().lower()
         now = utcnow_iso()
         with self.db.connect() as conn:
-            users = conn.execute("SELECT * FROM canonical_users WHERE invalidated_at IS NULL").fetchall()
+            conn.execute("BEGIN IMMEDIATE")
+            users = conn.execute("SELECT * FROM canonical_users WHERE project_slug = ? AND invalidated_at IS NULL", (project_slug,)).fetchall()
             for u in users:
                 aliases = json.loads(u["aliases_json"] or "[]")
                 for a in aliases:
@@ -190,10 +199,11 @@ class MemoryService:
                         return int(u["id"])
             cur = conn.execute(
                 """
-                INSERT INTO canonical_users (display_name, aliases_json, role_badges_json, valid_from)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO canonical_users (project_slug, display_name, aliases_json, role_badges_json, valid_from)
+                VALUES (?, ?, ?, ?, ?)
                 """,
                 (
+                    project_slug,
                     display_name or handle,
                     json.dumps([{"channel": norm_channel, "handle": handle}], ensure_ascii=False),
                     json.dumps(role_badges or [], ensure_ascii=False),
@@ -202,7 +212,9 @@ class MemoryService:
             )
             return int(cur.lastrowid)
 
-    def merge_canonical_users(self, primary_user_id: int, secondary_user_id: int) -> dict[str, Any]:
+    def merge_canonical_users(
+        self, primary_user_id: int, secondary_user_id: int, *, project_slug: str | None = None
+    ) -> dict[str, Any]:
         """Manual One-ID cross-platform account binding with temporal invalidation on the merged record."""
         if primary_user_id == secondary_user_id:
             raise ValueError("不能将同一用户与自己合并")
@@ -212,6 +224,8 @@ class MemoryService:
             s = conn.execute("SELECT * FROM canonical_users WHERE id = ?", (secondary_user_id,)).fetchone()
             if not p or not s:
                 raise ValueError("未找到对应用户档案")
+            if p["project_slug"] != s["project_slug"] or (project_slug is not None and p["project_slug"] != project_slug):
+                raise ValueError("只能合并同一项目的用户档案")
             p_aliases = json.loads(p["aliases_json"] or "[]")
             s_aliases = json.loads(s["aliases_json"] or "[]")
             seen = {(a.get("channel"), a.get("handle")) for a in p_aliases}
@@ -244,17 +258,17 @@ class MemoryService:
                 (now, primary_user_id, secondary_user_id),
             )
             conn.execute(
-                "UPDATE raw_messages SET canonical_user_id = ? WHERE canonical_user_id = ?",
-                (primary_user_id, secondary_user_id),
+                "UPDATE raw_messages SET canonical_user_id = ? WHERE canonical_user_id = ? AND project_slug = ?",
+                (primary_user_id, secondary_user_id, p["project_slug"]),
             )
             updated = conn.execute("SELECT * FROM canonical_users WHERE id = ?", (primary_user_id,)).fetchone()
             return self._user_row(updated)
 
-    def set_priority_watch(self, handle_or_name: str, enabled: bool = True) -> dict[str, Any]:
+    def set_priority_watch(self, handle_or_name: str, enabled: bool = True, *, project_slug: str = "hypit") -> dict[str, Any]:
         target = handle_or_name.lstrip("@").strip().lower()
         now = utcnow_iso()
         with self.db.connect() as conn:
-            users = conn.execute("SELECT * FROM canonical_users WHERE invalidated_at IS NULL").fetchall()
+            users = conn.execute("SELECT * FROM canonical_users WHERE project_slug = ? AND invalidated_at IS NULL", (project_slug,)).fetchall()
             for u in users:
                 aliases = json.loads(u["aliases_json"] or "[]")
                 hay = [u["display_name"].lower()] + [a.get("handle", "").lstrip("@").lower() for a in aliases]
@@ -267,10 +281,11 @@ class MemoryService:
                     return self._user_row(refreshed)
             cur = conn.execute(
                 """
-                INSERT INTO canonical_users (display_name, aliases_json, role_badges_json, is_priority_watch, valid_from)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO canonical_users (project_slug, display_name, aliases_json, role_badges_json, is_priority_watch, valid_from)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    project_slug,
                     handle_or_name.strip(),
                     json.dumps([{"channel": "manual", "handle": handle_or_name.strip()}], ensure_ascii=False),
                     json.dumps(["主理人重点关注"], ensure_ascii=False),
@@ -281,10 +296,11 @@ class MemoryService:
             created = conn.execute("SELECT * FROM canonical_users WHERE id = ?", (cur.lastrowid,)).fetchone()
             return self._user_row(created)
 
-    def list_users(self) -> list[dict[str, Any]]:
+    def list_users(self, *, project_slug: str = "hypit") -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM canonical_users WHERE invalidated_at IS NULL ORDER BY is_priority_watch DESC, signal_count DESC, id ASC"
+                "SELECT * FROM canonical_users WHERE project_slug = ? AND invalidated_at IS NULL ORDER BY is_priority_watch DESC, signal_count DESC, id ASC",
+                (project_slug,),
             ).fetchall()
         return [self._user_row(r) for r in rows]
 
@@ -295,17 +311,19 @@ class MemoryService:
         d["is_priority_watch"] = bool(d["is_priority_watch"])
         return d
 
-    def upsert_semantic_fact(self, fact_key: str, category: str, content: str, source: str = "founder") -> dict[str, Any]:
+    def upsert_semantic_fact(
+        self, fact_key: str, category: str, content: str, source: str = "founder", *, project_slug: str = "hypit"
+    ) -> dict[str, Any]:
         """Temporal invalidation: invalidate previous active fact for same fact_key and insert new version."""
         now = utcnow_iso()
         with self.db.connect() as conn:
             prev = conn.execute(
-                "SELECT * FROM semantic_facts WHERE fact_key = ? AND invalidated_at IS NULL ORDER BY id DESC LIMIT 1",
-                (fact_key,),
+                "SELECT * FROM semantic_facts WHERE project_slug = ? AND fact_key = ? AND invalidated_at IS NULL ORDER BY id DESC LIMIT 1",
+                (project_slug, fact_key),
             ).fetchone()
             cur = conn.execute(
-                "INSERT INTO semantic_facts (fact_key, category, content, valid_from, source) VALUES (?, ?, ?, ?, ?)",
-                (fact_key, category, content, now, source),
+                "INSERT INTO semantic_facts (project_slug, fact_key, category, content, valid_from, source) VALUES (?, ?, ?, ?, ?, ?)",
+                (project_slug, fact_key, category, content, now, source),
             )
             new_id = cur.lastrowid
             if prev:
@@ -316,12 +334,12 @@ class MemoryService:
             row = conn.execute("SELECT * FROM semantic_facts WHERE id = ?", (new_id,)).fetchone()
             return dict(row)
 
-    def list_semantic_facts(self, include_invalidated: bool = True) -> list[dict[str, Any]]:
+    def list_semantic_facts(self, include_invalidated: bool = True, *, project_slug: str = "hypit") -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             if include_invalidated:
-                rows = conn.execute("SELECT * FROM semantic_facts ORDER BY invalidated_at IS NOT NULL, id DESC").fetchall()
+                rows = conn.execute("SELECT * FROM semantic_facts WHERE project_slug = ? ORDER BY invalidated_at IS NOT NULL, id DESC", (project_slug,)).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM semantic_facts WHERE invalidated_at IS NULL ORDER BY id DESC").fetchall()
+                rows = conn.execute("SELECT * FROM semantic_facts WHERE project_slug = ? AND invalidated_at IS NULL ORDER BY id DESC", (project_slug,)).fetchall()
         return [dict(r) for r in rows]
 
     # ---- Episodic Memory (Borderline Spot Check & Precedents) ----
@@ -335,16 +353,18 @@ class MemoryService:
         founder_verdict: str,
         rationale: str = "",
         tags: list[str] | None = None,
+        project_slug: str = "hypit",
     ) -> dict[str, Any]:
         now = utcnow_iso()
         with self.db.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO episodic_cases
-                (raw_message_id, sample_text, channel, original_pool, founder_verdict, rationale, tags_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (project_slug, raw_message_id, sample_text, channel, original_pool, founder_verdict, rationale, tags_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    project_slug,
                     raw_message_id,
                     sample_text[:800],
                     channel,
@@ -358,16 +378,16 @@ class MemoryService:
             row = conn.execute("SELECT * FROM episodic_cases WHERE id = ?", (cur.lastrowid,)).fetchone()
         return self._case_row(row)
 
-    def list_episodic_cases(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_episodic_cases(self, limit: int = 30, *, project_slug: str = "hypit") -> list[dict[str, Any]]:
         with self.db.connect() as conn:
-            rows = conn.execute("SELECT * FROM episodic_cases ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute("SELECT * FROM episodic_cases WHERE project_slug = ? ORDER BY id DESC LIMIT ?", (project_slug, limit)).fetchall()
         return [self._case_row(r) for r in rows]
 
-    def find_similar_cases(self, text: str, limit: int = 3) -> list[dict[str, Any]]:
+    def find_similar_cases(self, text: str, limit: int = 3, *, project_slug: str = "hypit") -> list[dict[str, Any]]:
         tokens = set(re.findall(r"[a-z0-9_\u4e00-\u9fff]{2,}", text.lower()))
         if not tokens:
             return []
-        cases = self.list_episodic_cases(limit=50)
+        cases = self.list_episodic_cases(limit=50, project_slug=project_slug)
         scored: list[tuple[int, dict[str, Any]]] = []
         for c in cases:
             ctoks = set(re.findall(r"[a-z0-9_\u4e00-\u9fff]{2,}", c["sample_text"].lower()))

@@ -68,10 +68,10 @@ def generate_bot_avatar(
         width=max(2, size // 64),
     )
 
-    glyph = (icon or "🤖").strip() or "🤖"
+    glyph = (icon or "").replace("🤖", "").strip()
     rendered_emoji = False
 
-    if Path(APPLE_EMOJI_FONT).exists():
+    if glyph and Path(APPLE_EMOJI_FONT).exists():
         try:
             emoji_font = ImageFont.truetype(APPLE_EMOJI_FONT, 160)
             tmp = Image.new("RGBA", (256, 256), (0, 0, 0, 0))

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Search,
   Plus,
@@ -17,10 +17,14 @@ import {
   Link2,
 } from 'lucide-react';
 import { api } from '../api';
-import type { DiscoveryItem, DiscoveryResponse, MonitoredSource } from '../types';
+import type { DiscoveryItem, DiscoveryResponse, MonitoredSource, ProjectGroup } from '../types';
 import { ChannelBadge, formatShortTime } from '../components/Badges';
 
 interface DiscoveryPageProps {
+  project: ProjectGroup;
+  searchQuery?: string;
+  redditOAuthConfigured: boolean;
+  onSearch: (query: string) => void;
   onRefreshGlobal: () => Promise<void>;
   onSyncNow: () => Promise<void>;
   onOpenSettings: () => void;
@@ -28,12 +32,19 @@ interface DiscoveryPageProps {
 }
 
 export function DiscoveryPage({
+  project,
+  searchQuery,
+  redditOAuthConfigured,
+  onSearch,
   onRefreshGlobal,
   onSyncNow,
   onOpenSettings,
   onToast,
 }: DiscoveryPageProps) {
-  const [query, setQuery] = useState('hypit');
+  const { slug } = project;
+  const defaultQuery = project.query_keywords.split(/[,，]/, 1)[0].trim() || project.name || slug;
+  const submittedQuery = searchQuery ?? defaultQuery;
+  const [query, setQuery] = useState(submittedQuery);
   const [data, setData] = useState<DiscoveryResponse | null>(null);
   const [sources, setSources] = useState<MonitoredSource[]>([]);
   const [loading, setLoading] = useState(false);
@@ -41,33 +52,46 @@ export function DiscoveryPage({
   const [customSub, setCustomSub] = useState('');
   const [customKw, setCustomKw] = useState('');
   const [customRepo, setCustomRepo] = useState('');
+  const request = useRef<AbortController | null>(null);
+  const currentQuery = useRef(submittedQuery);
 
-  const loadDiscovery = async (q = query) => {
+  const loadDiscovery = useCallback(async (q: string) => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setData((previous) => previous?.query === q ? previous : null);
     setLoading(true);
     try {
-      const [disc, srcs] = await Promise.all([api.discover(q), api.listSources()]);
+      const [disc, srcs] = await Promise.all([
+        api.discover(q, slug, controller.signal),
+        api.listSources(slug, controller.signal),
+      ]);
+      if (controller.signal.aborted) return;
       setData(disc);
       setSources(srcs);
     } catch (e: any) {
-      onToast(`生态搜索失败: ${e.message}`, 'err');
+      if (!controller.signal.aborted) onToast(`社区搜索失败: ${e.message}`, 'err');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
+  }, [onToast, slug]);
 
   useEffect(() => {
-    loadDiscovery('hypit');
-  }, []);
+    currentQuery.current = submittedQuery;
+    void loadDiscovery(submittedQuery);
+    return () => request.current?.abort();
+  }, [loadDiscovery, submittedQuery]);
 
   const handleToggleMonitor = async (item: DiscoveryItem) => {
     const key = `${item.source_type}:${item.identifier}`;
     setTogglingKey(key);
     try {
       if (item.monitored && item.monitored_id) {
-        await api.deleteSource(item.monitored_id);
+        await api.deleteSource(item.monitored_id, slug);
         onToast(`已取消监控：${item.display_name}`, 'ok');
       } else {
         await api.addSource({
+          project_slug: slug,
           source_type: item.source_type,
           identifier: item.identifier,
           display_name: item.display_name,
@@ -75,9 +99,9 @@ export function DiscoveryPage({
           url: item.url || '',
           metadata: item.metadata || {},
         });
-        onToast(`已加入监控池：${item.display_name}（下轮同步自动拉取）`, 'ok');
+        onToast(`已添加来源：${item.display_name}`, 'ok');
       }
-      await loadDiscovery(query);
+      await loadDiscovery(currentQuery.current);
       await onRefreshGlobal();
     } catch (e: any) {
       onToast(`操作失败: ${e.message}`, 'err');
@@ -89,9 +113,9 @@ export function DiscoveryPage({
   const handleRemoveSource = async (src: MonitoredSource) => {
     setTogglingKey(`src:${src.id}`);
     try {
-      await api.deleteSource(src.id);
+      await api.deleteSource(src.id, slug);
       onToast(`已移除监控源：${src.display_name}`, 'ok');
-      await loadDiscovery(query);
+      await loadDiscovery(currentQuery.current);
       await onRefreshGlobal();
     } catch (e: any) {
       onToast(`移除失败: ${e.message}`, 'err');
@@ -122,6 +146,7 @@ export function DiscoveryPage({
     }
     try {
       await api.addSource({
+        project_slug: slug,
         source_type,
         identifier,
         display_name,
@@ -130,7 +155,7 @@ export function DiscoveryPage({
       });
       clearFn();
       onToast(`已添加进监控：${display_name}`, 'ok');
-      await loadDiscovery(query);
+      await loadDiscovery(currentQuery.current);
       await onRefreshGlobal();
     } catch (e: any) {
       onToast(`添加失败: ${e.message}`, 'err');
@@ -150,7 +175,7 @@ export function DiscoveryPage({
           : `Beeper 分流提示：${res.message}`,
         res.ok ? 'ok' : 'warn'
       );
-      await loadDiscovery(query);
+      await loadDiscovery(currentQuery.current);
     } catch (e: any) {
       onToast(`Beeper 分流失败: ${e.message}`, 'err');
     }
@@ -170,17 +195,20 @@ export function DiscoveryPage({
     }
   };
 
+  const redditLive = data?.reddit.live_reachable === true;
+  const resultQuery = data?.query.toLowerCase();
+
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5 wrap-anywhere max-sm:[&_button]:min-h-11 max-sm:[&_input]:min-h-11 max-sm:[&_input]:text-base">
       {/* Search & Action Header */}
       <section className="rounded-xl border border-[#222630] bg-[#111318] p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-sm font-semibold text-[#F0F2F7]">
-              hypit 生态列表发现与一键接入（Discovery & Quick-Add）
+              {project.name} 的社区来源
             </h2>
             <p className="mt-0.5 text-xs text-[#8A93A5]">
-              全网扫描 GitHub 仓库/PR、Reddit 推荐板块与关键词流、本机 Beeper（Discord & X，显式跳过 WeChat），点击按钮立即纳入监控流水线。
+              搜索 GitHub、Reddit 和 Beeper 中的 Discord 或 X，并把相关来源加入当前项目。
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -197,23 +225,27 @@ export function DiscoveryPage({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            loadDiscovery(query);
+            const nextQuery = query.trim() || defaultQuery;
+            setQuery(nextQuery);
+            if (nextQuery === submittedQuery) void loadDiscovery(nextQuery);
+            else onSearch(nextQuery);
           }}
-          className="mt-3.5 flex flex-wrap items-center gap-2"
+          className="mt-3.5 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center"
         >
-          <div className="relative flex-1 min-w-[240px]">
+          <div className="relative min-w-0 flex-1 sm:min-w-[240px]">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6B7487]" />
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索项目或生态关键词（默认 hypit，可输入 SVML / Claude Code video）"
+              aria-label="社区搜索关键词"
+              placeholder={`搜索社区来源，例如 ${defaultQuery}`}
               className="w-full rounded-md border border-[#282E3C] bg-[#0D0F14] pl-8 pr-3 py-1.5 text-xs text-[#EDF0F6] placeholder-[#616A7D] focus:border-[#5E6AD2] focus:outline-none"
             />
           </div>
           <button
             type="submit"
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#2E3545] bg-[#181C26] px-3 py-1.5 text-xs font-medium text-[#E1E5EF] hover:bg-[#222836] disabled:opacity-50"
+            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#2E3545] bg-[#181C26] px-3 py-1.5 text-xs font-medium text-[#E1E5EF] hover:bg-[#222836] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             {loading ? '扫描中...' : '重新扫描全渠道'}
@@ -223,7 +255,7 @@ export function DiscoveryPage({
 
       {/* Active Monitored Pool */}
       <section className="rounded-xl border border-[#222630] bg-[#111318] p-4">
-        <div className="flex items-center justify-between gap-2 mb-3">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sparkles className="h-3.5 text-[#8A95F8] w-3.5" />
             <h3 className="text-xs font-semibold text-[#E8ECF4]">
@@ -244,10 +276,10 @@ export function DiscoveryPage({
             {sources.map((src) => (
               <div
                 key={src.id}
-                className="inline-flex items-center gap-2 rounded-lg border border-[#282E3C] bg-[#151822] px-2.5 py-1.5 text-xs"
+                className="inline-flex max-w-full items-center gap-2 rounded-lg border border-[#282E3C] bg-[#151822] px-2.5 py-1.5 text-xs"
               >
                 <ChannelBadge source={src.source_type} />
-                <span className="font-medium text-[#E5E9F2]">{src.display_name}</span>
+                <span className="min-w-0 font-medium text-[#E5E9F2]">{src.display_name}</span>
                 {src.last_synced_at && (
                   <span className="font-mono text-[10px] text-[#666F82]">
                     {formatShortTime(src.last_synced_at)}
@@ -257,7 +289,7 @@ export function DiscoveryPage({
                   onClick={() => handleRemoveSource(src)}
                   disabled={togglingKey === `src:${src.id}`}
                   title="移除监控"
-                  className="rounded p-0.5 text-[#757E91] hover:bg-rose-500/15 hover:text-rose-300 transition"
+                  className="inline-flex shrink-0 items-center justify-center rounded p-0.5 text-[#757E91] hover:bg-rose-500/15 hover:text-rose-300 transition max-sm:min-w-11"
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
@@ -271,7 +303,7 @@ export function DiscoveryPage({
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         {/* 1. GitHub Discovery */}
         <section className="rounded-xl border border-[#222630] bg-[#111318] flex flex-col">
-          <div className="border-b border-[#1E222B] px-4 py-3 flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222B] px-4 py-3">
             <div className="flex items-center gap-2">
               <GitBranch className="h-4 text-emerald-400 w-4" />
               <h3 className="text-xs font-semibold text-[#EDF0F6]">
@@ -281,31 +313,32 @@ export function DiscoveryPage({
                 {data?.github.repos.length ?? 0}
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex w-full min-w-0 items-center gap-1.5 sm:w-auto">
               <input
                 value={customRepo}
                 onChange={(e) => setCustomRepo(e.target.value)}
+                aria-label="GitHub 仓库"
                 placeholder="owner/repo"
-                className="w-32 rounded border border-[#282E3C] bg-[#0D0F14] px-2 py-1 text-[11px] text-[#E4E8F0] placeholder-[#5F687B] focus:border-[#5E6AD2] focus:outline-none"
+                className="min-w-0 flex-1 rounded border border-[#282E3C] bg-[#0D0F14] px-2 py-1 text-[11px] text-[#E4E8F0] placeholder-[#5F687B] focus:border-[#5E6AD2] focus:outline-none sm:w-32"
               />
               <button
                 onClick={() =>
                   handleQuickAddCustom('github_repo', customRepo, () => setCustomRepo(''))
                 }
-                className="rounded border border-[#2E3545] bg-[#191D27] px-2 py-1 text-[11px] text-[#D8DFEE] hover:bg-[#242B3A]"
+                className="shrink-0 rounded border border-[#2E3545] bg-[#191D27] px-2 py-1 text-[11px] text-[#D8DFEE] hover:bg-[#242B3A]"
               >
                 + 添加
               </button>
             </div>
           </div>
 
-          <div className="divide-y divide-[#1A1E27] max-h-[420px] overflow-y-auto">
+          <div className="divide-y divide-[#1A1E27] sm:max-h-[420px] sm:overflow-y-auto">
             {(data?.github.repos || []).map((repo) => {
               const key = `${repo.source_type}:${repo.identifier}`;
               return (
                 <div
                   key={key}
-                  className="px-4 py-3 flex items-start justify-between gap-3 hover:bg-[#151821] transition"
+                  className="flex flex-col items-start justify-between gap-2 px-4 py-3 hover:bg-[#151821] transition sm:flex-row sm:gap-3"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -328,7 +361,8 @@ export function DiscoveryPage({
                           href={repo.url}
                           target="_blank"
                           rel="noreferrer"
-                          className="text-[#6E788C] hover:text-[#B4BECE]"
+                          aria-label={`打开 ${repo.display_name}`}
+                          className="inline-flex items-center justify-center text-[#6E788C] hover:text-[#B4BECE] max-sm:size-11"
                         >
                           <ExternalLink className="h-3 w-3" />
                         </a>
@@ -374,7 +408,7 @@ export function DiscoveryPage({
         {/* 2. Beeper Discord & X Discovery (Explicitly skips WeChat) */}
         <section className="rounded-xl border border-[#222630] bg-[#111318] flex flex-col">
           <div className="border-b border-[#1E222B] px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <Radio className="h-4 text-indigo-400 w-4" />
               <h3 className="text-xs font-semibold text-[#EDF0F6]">
                 Beeper 本地会话（Discord & X）
@@ -388,7 +422,7 @@ export function DiscoveryPage({
               </span>
             </div>
             {!data?.beeper.authenticated && (
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   onClick={handleStartOAuth}
                   className="inline-flex items-center gap-1 rounded-md bg-[#5E6AD2] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#6E7AF0]"
@@ -437,7 +471,7 @@ export function DiscoveryPage({
             </div>
           )}
 
-          <div className="divide-y divide-[#1A1E27] max-h-[420px] overflow-y-auto">
+          <div className="divide-y divide-[#1A1E27] sm:max-h-[420px] sm:overflow-y-auto">
             {data && !data.beeper.authenticated ? (
               <div className="p-6 space-y-3">
                 <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/8 p-3.5 text-xs text-[#C7CEF0] space-y-1.5">
@@ -456,17 +490,20 @@ export function DiscoveryPage({
                 return (
                   <div
                     key={key}
-                    className="px-4 py-3 flex items-start justify-between gap-3 hover:bg-[#151821] transition"
+                    className="flex flex-col items-start justify-between gap-2 px-4 py-3 hover:bg-[#151821] transition sm:flex-row sm:gap-3"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <ChannelBadge source={chat.source_type}/>
-                        <span className="text-xs font-semibold text-[#EEF1F7] truncate">
+                        <span className="min-w-0 text-xs font-semibold text-[#EEF1F7] sm:truncate">
                           {chat.display_name}
                         </span>
-                        {chat.matched_hypit && (
+                        {resultQuery && (
+                          `${chat.display_name} ${chat.description}`.toLowerCase().includes(resultQuery) ||
+                          (slug === 'hypit' && resultQuery === 'hypit' && chat.matched_hypit)
+                        ) && (
                           <span className="rounded bg-[#5E6AD2]/20 border border-[#5E6AD2]/40 px-1.5 py-0.5 text-[10px] font-medium text-[#B8C0FF]">
-                            命中 hypit / AI 视频
+                            符合搜索
                           </span>
                         )}
                         {chat.is_low_priority && (
@@ -478,7 +515,7 @@ export function DiscoveryPage({
                       <p className="text-xs text-[#8D96A8] line-clamp-1">
                         {chat.description || 'Beeper 会话'}
                       </p>
-                      <div className="flex items-center gap-2 pt-0.5">
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <button
                           onClick={() =>
                             handleBeeperTriage(chat.identifier, chat.display_name, {
@@ -535,53 +572,53 @@ export function DiscoveryPage({
         {/* 3. Reddit Recommended Subreddits & Keyword Streams */}
         <section className="xl:col-span-2 rounded-xl border border-[#222630] bg-[#111318] flex flex-col">
           <div className="border-b border-[#1E222B] px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <Flame className="h-4 text-orange-400 w-4" />
               <h3 className="text-xs font-semibold text-[#EDF0F6]">
-                Reddit 推荐板块与关键词监控流（未关注板块主动发现）
+                Reddit 板块和关键词
               </h3>
               <span
                 className={`rounded-full px-2 py-0.5 text-[10px] font-medium border ${
-                  data?.reddit.live_reachable
+                  redditLive
                     ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
                     : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
                 }`}
               >
-                {data?.reddit.live_reachable
-                  ? 'Reddit 实时抓取在线'
-                  : '公开源受限 · 本地监控池模式'}
+                {!redditOAuthConfigured ? '需要 OAuth 授权' : redditLive ? '已连接' : data ? '暂未连接' : '待检查'}
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1">
+            <div className="flex w-full min-w-0 flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+              <div className="flex min-w-0 items-center gap-1">
                 <input
                   value={customSub}
                   onChange={(e) => setCustomSub(e.target.value)}
+                  aria-label="Reddit 板块"
                   placeholder="r/Subreddit"
-                  className="w-28 rounded border border-[#282E3C] bg-[#0D0F14] px-2 py-1 text-[11px] text-[#E4E8F0] placeholder-[#5F687B] focus:border-[#5E6AD2] focus:outline-none"
+                  className="min-w-0 flex-1 rounded border border-[#282E3C] bg-[#0D0F14] px-2 py-1 text-[11px] text-[#E4E8F0] placeholder-[#5F687B] focus:border-[#5E6AD2] focus:outline-none sm:w-28"
                 />
                 <button
                   onClick={() =>
                     handleQuickAddCustom('reddit_subreddit', customSub, () => setCustomSub(''))
                   }
-                  className="rounded border border-[#2E3545] bg-[#191D27] px-2 py-1 text-[11px] text-[#D8DFEE] hover:bg-[#242B3A]"
+                  className="shrink-0 rounded border border-[#2E3545] bg-[#191D27] px-2 py-1 text-[11px] text-[#D8DFEE] hover:bg-[#242B3A]"
                 >
                   + 板块
                 </button>
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex min-w-0 items-center gap-1">
                 <input
                   value={customKw}
                   onChange={(e) => setCustomKw(e.target.value)}
+                  aria-label="Reddit 关键词"
                   placeholder="关键词流"
-                  className="w-28 rounded border border-[#282E3C] bg-[#0D0F14] px-2 py-1 text-[11px] text-[#E4E8F0] placeholder-[#5F687B] focus:border-[#5E6AD2] focus:outline-none"
+                  className="min-w-0 flex-1 rounded border border-[#282E3C] bg-[#0D0F14] px-2 py-1 text-[11px] text-[#E4E8F0] placeholder-[#5F687B] focus:border-[#5E6AD2] focus:outline-none sm:w-28"
                 />
                 <button
                   onClick={() =>
                     handleQuickAddCustom('reddit_keyword', customKw, () => setCustomKw(''))
                   }
-                  className="rounded border border-[#2E3545] bg-[#191D27] px-2 py-1 text-[11px] text-[#D8DFEE] hover:bg-[#242B3A]"
+                  className="shrink-0 rounded border border-[#2E3545] bg-[#191D27] px-2 py-1 text-[11px] text-[#D8DFEE] hover:bg-[#242B3A]"
                 >
                   + 关键词
                 </button>
@@ -589,16 +626,21 @@ export function DiscoveryPage({
             </div>
           </div>
 
-          {data?.reddit.note && (
-            <div className="border-b border-[#1A1E27] bg-[#141720] px-4 py-2 text-[11px] text-[#95A0B5]">
-              {data.reddit.note}
+          {(!redditOAuthConfigured || (data?.reddit.note && !redditLive)) && (
+            <div className="flex flex-wrap items-center gap-x-3 border-b border-[#1A1E27] bg-[#141720] px-4 py-2 text-[11px] text-[#95A0B5]">
+              <span>{redditOAuthConfigured ? data?.reddit.note : '可以先添加来源。同步和搜索需要已获批准的 Reddit 应用凭据。'}</span>
+              {!redditOAuthConfigured && (
+                <button type="button" onClick={onOpenSettings} className="font-medium text-[#B8C0FF] hover:underline">
+                  打开设置
+                </button>
+              )}
             </div>
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[#1E222B]">
             <div className="p-4 space-y-2.5">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[#7A8396]">
-                推荐关注 Subreddit（一键纳入本地持续监控池）
+                相关板块
               </div>
               <div className="space-y-2">
                 {(data?.reddit.subreddits || []).map((sub) => {
@@ -606,7 +648,7 @@ export function DiscoveryPage({
                   return (
                     <div
                       key={key}
-                      className="rounded-lg border border-[#222630] bg-[#151822] px-3 py-2.5 flex items-start justify-between gap-3"
+                      className="flex flex-col items-start justify-between gap-2 rounded-lg border border-[#222630] bg-[#151822] px-3 py-2.5 sm:flex-row sm:gap-3"
                     >
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center gap-1.5">
@@ -618,7 +660,8 @@ export function DiscoveryPage({
                               href={sub.url}
                               target="_blank"
                               rel="noreferrer"
-                              className="text-[#6E788C] hover:text-[#B4BECE]"
+                              aria-label={`打开 ${sub.display_name}`}
+                              className="inline-flex shrink-0 items-center justify-center text-[#6E788C] hover:text-[#B4BECE] max-sm:size-11"
                             >
                               <ExternalLink className="h-3 w-3" />
                             </a>
@@ -657,7 +700,7 @@ export function DiscoveryPage({
 
             <div className="p-4 space-y-3">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[#7A8396]">
-                全网关键词订阅流（hypit / SVML / Video as Code）
+                关键词订阅
               </div>
               <div className="space-y-2">
                 {(data?.reddit.keywords || []).map((kw) => {
@@ -665,7 +708,7 @@ export function DiscoveryPage({
                   return (
                     <div
                       key={key}
-                      className="rounded-lg border border-[#222630] bg-[#151822] px-3 py-2 flex items-center justify-between gap-3"
+                      className="flex flex-col items-start justify-between gap-2 rounded-lg border border-[#222630] bg-[#151822] px-3 py-2 sm:flex-row sm:items-center sm:gap-3"
                     >
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-[#E8ECF4]">

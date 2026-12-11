@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import html
 import logging
-import re
 import time
 import uuid
 from typing import Any
@@ -11,78 +9,9 @@ from urllib.parse import quote
 import httpx
 
 from ..db import Database
+from ..message_format import render_matrix_message
 
 logger = logging.getLogger(__name__)
-
-
-def markdown_to_matrix_html(text: str) -> str:
-    """Convert lightweight Markdown into Matrix-compatible HTML for clean Beeper rendering."""
-    raw = text or ""
-    lines = raw.splitlines()
-    out_parts: list[str] = []
-    in_code_block = False
-    in_list = False
-
-    def _close_list() -> None:
-        nonlocal in_list
-        if in_list:
-            out_parts.append("</ul>")
-            in_list = False
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            _close_list()
-            if not in_code_block:
-                in_code_block = True
-                out_parts.append("<pre><code>")
-            else:
-                in_code_block = False
-                out_parts.append("</code></pre>")
-            continue
-        if in_code_block:
-            out_parts.append(html.escape(line) + "\n")
-            continue
-
-        if line.startswith("> "):
-            _close_list()
-            inner = _format_inline_md(html.escape(line[2:]))
-            out_parts.append(f"<blockquote>{inner}</blockquote>")
-            continue
-
-        if re.match(r"^\s*[-*]\s+", line):
-            if not in_list:
-                out_parts.append("<ul>")
-                in_list = True
-            item_txt = re.sub(r"^\s*[-*]\s+", "", line)
-            out_parts.append(f"<li>{_format_inline_md(html.escape(item_txt))}</li>")
-            continue
-
-        _close_list()
-        if out_parts and not out_parts[-1].endswith(("</ul>", "</blockquote>", "</pre>", "<br>")):
-            out_parts.append("<br>")
-        out_parts.append(_format_inline_md(html.escape(line)))
-
-    _close_list()
-    if in_code_block:
-        out_parts.append("</code></pre>")
-    return "".join(out_parts)
-
-
-def _format_inline_md(escaped_text: str) -> str:
-    code_spans: list[str] = []
-
-    def _stash_code(match: re.Match[str]) -> str:
-        idx = len(code_spans)
-        code_spans.append(f"<code>{match.group(1)}</code>")
-        return f"\x00CODE{idx}\x00"
-
-    s = re.sub(r"`([^`]+)`", _stash_code, escaped_text)
-    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", s)
-    for idx, snippet in enumerate(code_spans):
-        s = s.replace(f"\x00CODE{idx}\x00", snippet)
-    return s
 
 
 class MatrixBotConnector:
@@ -90,8 +19,7 @@ class MatrixBotConnector:
 
     Gives each bot (hypit, agent-reach, vincentwei1021, etc.) its own Matrix
     identity so replies appear on the LEFT side inside Beeper Desktop with
-    native typing indicators, own avatar/display name, and live m.replace
-    streaming edits.
+    native typing indicators and its own avatar and display name.
     """
 
     def __init__(self, database: Database):
@@ -254,13 +182,8 @@ class MatrixBotConnector:
         rid = quote(room_id, safe="")
         txn = self._txn_id()
         url = f"{creds['homeserver']}/_matrix/client/v3/rooms/{rid}/send/m.room.message/{txn}"
-        payload = {
-            "msgtype": "m.text",
-            "body": markdown_text,
-            "format": "org.matrix.custom.html",
-            "formatted_body": markdown_to_matrix_html(markdown_text),
-        }
         try:
+            payload = render_matrix_message(markdown_text)
             async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.put(url, headers=self._headers(creds["access_token"]), json=payload)
             if resp.status_code in (200, 201):
@@ -291,24 +214,15 @@ class MatrixBotConnector:
         rid = quote(room_id, safe="")
         txn = self._txn_id()
         url = f"{creds['homeserver']}/_matrix/client/v3/rooms/{rid}/send/m.room.message/{txn}"
-        html_body = markdown_to_matrix_html(markdown_text)
-        payload = {
-            "msgtype": "m.text",
-            "body": f"* {markdown_text}",
-            "format": "org.matrix.custom.html",
-            "formatted_body": f"* {html_body}",
-            "m.new_content": {
-                "msgtype": "m.text",
-                "body": markdown_text,
-                "format": "org.matrix.custom.html",
-                "formatted_body": html_body,
-            },
-            "m.relates_to": {
-                "rel_type": "m.replace",
-                "event_id": event_id,
-            },
-        }
         try:
+            content = render_matrix_message(markdown_text)
+            payload = {
+                **content,
+                "body": f"* {content['body']}",
+                "formatted_body": f"* {content['formatted_body']}",
+                "m.new_content": content,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": event_id},
+            }
             async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.put(url, headers=self._headers(creds["access_token"]), json=payload)
             if resp.status_code in (200, 201):

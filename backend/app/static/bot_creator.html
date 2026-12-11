@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bot Creator · CRMbot</title>
+  <style>
+    :root { color-scheme: dark; --bg: #101115; --panel: #171920; --text: #f3f5fa; --muted: #aab3c4; --edge: #2e3442; --accent: #b5baff; --primary: #6369df; --good: #8fdec0; --warn: #ffcf91; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+    main { width: min(100% - 2rem, 920px); margin: clamp(1.5rem, 5vw, 3.5rem) auto 3rem; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: clamp(24px, 4vw, 32px); letter-spacing: -.035em; line-height: 1.2; }
+    h2 { font-size: 15px; font-weight: 650; }
+    header > p { margin: .5rem 0 1.5rem; }
+    a { color: var(--accent); text-underline-offset: .18em; overflow-wrap: anywhere; }
+    button, input, select { font: inherit; }
+    button, .button-link { display: inline-flex; align-items: center; justify-content: center; min-height: 38px; padding: .45rem .75rem; border: 1px solid var(--edge); border-radius: 8px; background: #212530; color: var(--text); text-decoration: none; cursor: pointer; transition: background .15s; }
+    button:hover:not(:disabled), .button-link:hover { background: #343a4c; }
+    button.primary { border-color: var(--primary); background: var(--primary); color: #fff; font-weight: 650; }
+    button.primary:hover:not(:disabled) { background: #535acd; }
+    button:disabled { opacity: .52; cursor: default; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    input:not([type=checkbox]), select { min-width: 0; width: 100%; min-height: 38px; padding: .45rem .65rem; border: 1px solid var(--edge); border-radius: 8px; background: #111319; color: var(--text); }
+    label { display: block; font-weight: 600; margin: .75rem 0 .3rem; }
+    input[type=checkbox] { width: 16px; height: 16px; margin: 3px 0 0; accent-color: var(--primary); }
+    .grid { display: grid; grid-template-columns: minmax(0, 295px) minmax(0, 1fr); align-items: start; gap: 16px; }
+    .panel { border: 1px solid var(--edge); border-radius: 14px; padding: clamp(14px, 3vw, 20px); background: var(--panel); min-width: 0; }
+    .panel + .panel, .stack { margin-top: 12px; }
+    .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+    .divider { margin-top: 1rem; padding-top: .9rem; border-top: 1px solid var(--edge); }
+    .muted, .small { color: var(--muted); }
+    .small { font-size: 12px; }
+    .small:empty, .status:empty { display: none; }
+    .status { margin-top: .65rem; color: var(--muted); overflow-wrap: anywhere; }
+    .status[data-tone=error] { color: var(--warn); }
+    .status[data-tone=ok] { color: var(--good); }
+    .source-list { list-style: none; margin: .55rem 0 0; padding: 0; }
+    .source { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: .65rem; border-top: 1px solid var(--edge); padding: .7rem .25rem; transition: background .15s; }
+    .source:has(:checked) { background: #20243a; }
+    .source label { margin: 0; font-weight: 600; overflow-wrap: anywhere; cursor: pointer; }
+    .source .detail { margin-top: .2rem; gap: .35rem .75rem; }
+    .source .detail a { color: #c2c5f6; }
+    .source .result { color: var(--good); }
+    .source .result[data-error] { color: var(--warn); }
+    .search-footer { justify-content: space-between; }
+    details summary { color: var(--muted); cursor: pointer; }
+    body.embedded { color-scheme: light dark; --bg: #f4f5f4; --panel: #fff; --text: #252827; --muted: #555b57; --edge: #d9dddb; --accent: #343f38; --primary: #373e39; --good: #254c38; --warn: #7b3d21; --input: #fff; --hover: #ecefed; --selected: #e9eeea; }
+    @media (prefers-color-scheme: dark) {
+      body.embedded { --bg: #202321; --panel: #282c29; --text: #eef0ee; --muted: #bdc4be; --edge: #414742; --accent: #d0dcd3; --primary: #454f48; --good: #a4d0b2; --warn: #f4c6a9; --input: #222622; --hover: #343b36; --selected: #323d35; }
+    }
+    body.embedded main { width: calc(100% - 24px); margin: 0 auto 14px; }
+    body.embedded header { position: sticky; top: 0; z-index: 1; padding: 12px 0; background: var(--bg); }
+    body.embedded h1 { font-size: 22px; letter-spacing: -.02em; }
+    body.embedded header > p { margin: .25rem 0 0; }
+    body.embedded .grid { grid-template-columns: minmax(0, 205px) minmax(0, 1fr); gap: 10px; }
+    body.embedded .panel { border-radius: 10px; padding: 12px; }
+    body.embedded button:not(.primary), body.embedded .button-link { background: var(--panel); }
+    body.embedded input:not([type=checkbox]), body.embedded select { background: var(--input); }
+    body.embedded button:hover:not(:disabled):not(.primary), body.embedded .button-link:hover { background: var(--hover); }
+    body.embedded button.primary:hover:not(:disabled) { opacity: .85; }
+    body.embedded .source:has(:checked) { background: var(--selected); }
+    body.embedded .source .detail a { color: var(--accent); }
+    @media (max-width: 660px) { .grid { grid-template-columns: 1fr; } }
+    @media (max-width: 550px) { body.embedded .grid { grid-template-columns: 1fr; } }
+    @media (max-width: 380px) { .entry { grid-template-columns: 1fr; } }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Bot Creator</h1>
+    <p class="muted">Find community sources and choose what your bot follows.</p>
+  </header>
+
+  <div class="grid">
+    <div>
+      <section class="panel" aria-labelledby="project-heading">
+        <h2 id="project-heading">Project</h2>
+        <label for="project">Destination</label>
+        <select id="project">
+          <option value="">Create a new bot</option>
+        </select>
+        <div id="new-project">
+          <label for="name">Project name</label>
+          <input id="name" maxlength="80" placeholder="Example Project">
+          <label for="slug">Project ID</label>
+          <input id="slug" maxlength="63" autocapitalize="off" spellcheck="false" placeholder="example-project" aria-describedby="slug-help">
+          <p id="slug-help" class="small stack">Use letters, numbers, hyphens, or underscores.</p>
+        </div>
+        <p id="project-status" role="status" class="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="beeper-heading">
+        <h2 id="beeper-heading">Beeper</h2>
+        <p id="beeper-message" class="small stack" aria-live="polite">Checking the connection…</p>
+        <div class="row stack">
+          <a id="beeper-download" class="button-link" href="https://www.beeper.com/download" target="_blank" rel="noreferrer" hidden>Get Beeper</a>
+          <button id="authorize" type="button" hidden>Connect Beeper</button>
+          <a id="authorize-link" class="button-link" target="_blank" rel="noreferrer" hidden>Open sign-in</a>
+          <button id="recheck" type="button" hidden>Recheck</button>
+          <button id="setup-room" type="button" hidden>Set up bot chat</button>
+          <button id="open-room" type="button" hidden>Open in Beeper</button>
+        </div>
+        <p id="beeper-status" class="status" role="status"></p>
+      </section>
+    </div>
+
+    <section class="panel" aria-labelledby="sources-heading">
+      <h2 id="sources-heading">Sources</h2>
+      <form id="search-form">
+        <label for="query">Project name or GitHub repository</label>
+        <div class="entry">
+          <input id="query" maxlength="120" placeholder="Example Project or a GitHub URL" required>
+          <button id="search" type="submit" class="primary">Find sources</button>
+        </div>
+        <details id="gemini" class="stack" hidden>
+          <summary>Use a Gemini API key for this search</summary>
+          <label for="key">Gemini API key</label>
+          <input id="key" type="password" maxlength="512" autocomplete="off" spellcheck="false" placeholder="Optional">
+          <p class="small stack">The key is used for this search. <a id="gemini-key-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Get a Gemini API key</a></p>
+        </details>
+      </form>
+      <p id="search-status" role="status" class="status"></p>
+
+      <form id="manual-form" class="divider">
+        <label for="manual-url">Add a source you already know</label>
+        <div class="entry">
+          <input id="manual-url" type="url" maxlength="2048" placeholder="https://" required>
+          <button type="submit">Select link</button>
+        </div>
+        <p id="manual-status" class="status" role="status"></p>
+      </form>
+
+      <ul id="sources" class="source-list" aria-label="Available sources"></ul>
+      <div class="row search-footer divider">
+        <span id="selection" class="small" aria-live="polite">0 selected</span>
+        <button id="apply" type="button" class="primary" disabled>Add selected</button>
+      </div>
+      <p id="apply-status" role="status" class="status"></p>
+    </section>
+  </div>
+</main>
+<script>
+  const lookup = (id) => document.getElementById(id);
+  const projectInput = lookup('project');
+  const queryInput = lookup('query');
+  const nameInput = lookup('name');
+  const slugInput = lookup('slug');
+  const keyInput = lookup('key');
+  const sourceList = lookup('sources');
+  const applyButton = lookup('apply');
+  const parameters = new URLSearchParams(location.search);
+  const requestedSlug = parameters.get('project') || '';
+  const embedded = parameters.get('embedded') === '1';
+  document.body.classList.toggle('embedded', embedded);
+  if (embedded) {
+    lookup('beeper-download').textContent = 'Copy download link';
+    lookup('authorize-link').textContent = 'Copy sign-in link';
+    lookup('gemini-key-link').textContent = 'Copy key page link';
+  }
+  const sources = new Map();
+  const linkStates = new Map();
+  const platformNames = { github: 'GitHub', x: 'X', discord: 'Discord', reddit: 'Reddit', slack: 'Slack', telegram: 'Telegram', web: 'Website' };
+  let projects = [];
+  let beeper = {};
+  let stateLoaded = false;
+  let busy = false;
+  let searching = false;
+  let slugEdited = false;
+
+  function status(id, message, tone = '') {
+    const node = lookup(id);
+    node.textContent = message;
+    node.dataset.tone = tone;
+  }
+
+  async function request(path, body) {
+    const options = { cache: 'no-store' };
+    if (body !== undefined) {
+      options.method = 'POST';
+      options.headers = { 'Content-Type': 'application/json' };
+      options.body = JSON.stringify(body);
+    }
+    const response = await fetch(path, options);
+    const result = await response.json();
+    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : `Request failed (${response.status}).`);
+    return result;
+  }
+
+  function safeURL(value) {
+    if (!value) return null;
+    try {
+      const url = new URL(value);
+      return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function newSlug(value) {
+    return value.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 63).replace(/-$/, '');
+  }
+
+  function nameFromSearch(value) {
+    const url = safeURL(value);
+    return url ? url.pathname.split('/').filter(Boolean).slice(-1)[0]?.replace(/\.git$/, '') || url.hostname : value;
+  }
+
+  function roomReady() {
+    return beeper.reachable && beeper.authenticated && beeper.matrix_available;
+  }
+
+  function currentProject() {
+    return projects.find((project) => project.slug === projectInput.value);
+  }
+
+  function stateFor(url) {
+    const project = currentProject();
+    return project ? linkStates.get(project.slug)?.get(url) : undefined;
+  }
+
+  function updateControls() {
+    const count = [...sources.values()].filter((source) => source.selected && !stateFor(source.url)?.added).length;
+    lookup('selection').textContent = `${count} selected`;
+    applyButton.textContent = busy ? 'Saving…' : currentProject() ? 'Add selected' : 'Create bot and add selected';
+    applyButton.disabled = busy || searching || !stateLoaded || !count;
+    projectInput.disabled = busy;
+    lookup('new-project').hidden = Boolean(currentProject());
+    lookup('search').disabled = busy || searching;
+    lookup('search').textContent = searching ? 'Finding sources…' : 'Find sources';
+  }
+
+  function link(text, href) {
+    const node = document.createElement('a');
+    node.href = href;
+    node.textContent = text;
+    node.target = '_blank';
+    node.rel = 'noopener noreferrer';
+    return node;
+  }
+
+  function renderSources() {
+    sourceList.replaceChildren();
+    for (const [index, source] of [...sources.values()].entries()) {
+      const row = document.createElement('li');
+      row.className = 'source';
+      const result = stateFor(source.url);
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.id = `source-${index}`;
+      checkbox.checked = source.selected || Boolean(result?.added);
+      checkbox.disabled = busy || Boolean(result?.added);
+      checkbox.addEventListener('change', () => { source.selected = checkbox.checked; updateControls(); });
+
+      const content = document.createElement('div');
+      const label = document.createElement('label');
+      label.htmlFor = checkbox.id;
+      label.textContent = source.title;
+      const detail = document.createElement('div');
+      detail.className = 'row small detail';
+      const platform = document.createElement('span');
+      const mode = source.monitorable ? 'Monitor when supported' : 'Reference';
+      platform.textContent = `${platformNames[source.platform] || 'Link'} · ${mode}`;
+      detail.append(platform, link(embedded ? 'Copy source link' : 'Open source', source.url));
+      if (source.evidence_url && source.evidence_url !== source.url) {
+        detail.append(link(embedded ? 'Copy reference link' : 'Found in', source.evidence_url));
+      }
+      if (result) {
+        const outcome = document.createElement('span');
+        outcome.className = 'result';
+        if (!result.added) outcome.dataset.error = '';
+        outcome.textContent = result.message;
+        detail.append(outcome);
+      }
+      content.append(label, detail);
+      row.append(checkbox, content);
+      sourceList.append(row);
+    }
+    updateControls();
+  }
+
+  function renderBeeper() {
+    const ready = roomReady();
+    const project = currentProject();
+    lookup('beeper-download').hidden = Boolean(beeper.reachable);
+    lookup('authorize').hidden = !beeper.reachable || Boolean(beeper.authenticated);
+    lookup('recheck').hidden = Boolean(ready);
+    lookup('setup-room').hidden = !ready || !project || Boolean(project.demo_chat_id);
+    lookup('open-room').hidden = !ready || !project?.demo_chat_id;
+    if (!beeper.reachable) {
+      lookup('beeper-message').textContent = 'Install Beeper Desktop or open the installed app and sign in. You can save sources first.';
+    } else if (!beeper.authenticated) {
+      lookup('beeper-message').textContent = 'Sign in to Beeper Desktop, then connect it to create a bot chat.';
+    } else if (!beeper.matrix_available) {
+      lookup('beeper-message').textContent = 'Sign in to your Beeper account in Desktop to set up a bot chat.';
+    } else {
+      lookup('beeper-message').textContent = project?.demo_chat_id ? 'Your project chat is ready.' : 'Beeper is connected.';
+      if (!beeper.discord_connected && [...sources.values()].some((source) => source.platform === 'discord')) {
+        lookup('beeper-message').textContent += ' Connect a Discord account in Beeper to read Discord chats.';
+      }
+    }
+  }
+
+  function renderProjects(slug) {
+    projectInput.replaceChildren(new Option('Create a new bot', ''));
+    for (const project of projects) projectInput.add(new Option(project.name, project.slug));
+    projectInput.value = projects.some((project) => project.slug === slug) ? slug : '';
+    renderBeeper();
+    renderSources();
+  }
+
+  async function loadState(slug = projectInput.value) {
+    const data = await request('/api/bot-creator/state');
+    projects = Array.isArray(data.projects) ? data.projects : [];
+    beeper = data.beeper || {};
+    lookup('gemini').hidden = Boolean(data.gemini_configured);
+    stateLoaded = true;
+    renderProjects(slug);
+  }
+
+  nameInput.addEventListener('input', () => {
+    if (!slugEdited) slugInput.value = newSlug(nameInput.value);
+  });
+  slugInput.addEventListener('input', () => { slugEdited = true; });
+  projectInput.addEventListener('change', () => {
+    if (currentProject()) queryInput.value = currentProject().name;
+    for (const row of sources.values()) row.selected = false;
+    status('apply-status', '');
+    renderBeeper();
+    renderSources();
+  });
+
+  lookup('search-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const query = queryInput.value.trim();
+    if (searching || busy || !query) return;
+    searching = true;
+    updateControls();
+    status('search-status', 'Finding project sources…');
+    const key = keyInput.value.trim();
+    keyInput.value = '';
+    try {
+      const data = await request('/api/bot-creator/discover', key ? { query, api_key: key } : { query });
+      for (const [url, row] of sources) if (!row.manual) sources.delete(url);
+      for (const item of data.sources || []) {
+        const url = safeURL(item.url);
+        const evidence = safeURL(item.evidence_url);
+        if (!url || sources.has(url.href)) continue;
+        sources.set(url.href, { url: url.href, title: String(item.title || url.hostname).slice(0, 200),
+          platform: item.platform, monitorable: item.monitorable === true, evidence_url: evidence?.href, selected: false });
+      }
+      if (!currentProject() && !nameInput.value) {
+        nameInput.value = nameFromSearch(query).slice(0, 80);
+        if (!slugEdited) slugInput.value = newSlug(nameInput.value);
+      }
+      const message = sources.size ? `${sources.size} ${sources.size === 1 ? 'source' : 'sources'} available.` : 'No sources found. Try a GitHub repository URL or paste a source below.';
+      const ranking = data.used_gemini ? ` Ranked by ${data.model}.` : '';
+      status('search-status', `${message}${ranking}${data.note ? ` ${data.note}` : ''}`);
+    } catch (error) {
+      status('search-status', error.message, 'error');
+    } finally {
+      searching = false;
+      renderBeeper();
+      renderSources();
+    }
+  });
+
+  lookup('manual-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (busy) return;
+    const input = lookup('manual-url');
+    const url = safeURL(input.value.trim());
+    if (!url) {
+      status('manual-status', 'Enter a public HTTP or HTTPS link without credentials.', 'error');
+      return;
+    }
+    const source = sources.get(url.href) || { url: url.href, title: url.hostname + url.pathname, platform: 'web', monitorable: true };
+    sources.set(url.href, { ...source, selected: true, manual: true });
+    input.value = '';
+    status('manual-status', '');
+    renderSources();
+  });
+
+  applyButton.addEventListener('click', async () => {
+    const selected = [...sources.values()].filter((source) => source.selected && !stateFor(source.url)?.added);
+    if (busy || searching || !stateLoaded || !selected.length) return;
+    let project = currentProject();
+    if (!project) {
+      const name = nameInput.value.trim();
+      const slug = slugInput.value.trim();
+      if (!name || !/^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$/.test(slug)) {
+        status('project-status', 'Enter a project name and a valid project ID.', 'error');
+        (name ? slugInput : nameInput).focus();
+        return;
+      }
+      if (projects.some((item) => item.slug === slug)) {
+        status('project-status', 'That project ID already exists. Choose it as the destination.', 'error');
+        return;
+      }
+      project = { slug, name, pending: true };
+    }
+    busy = true;
+    [nameInput, slugInput].forEach((input) => { input.disabled = true; });
+    status('project-status', '');
+    status('apply-status', `Saving ${selected.length} ${selected.length === 1 ? 'source' : 'sources'}…`);
+    renderSources();
+    try {
+      if (project.pending) {
+        const result = await request('/api/projects', { slug: project.slug, name: project.name, activate: false, setup_beeper_rooms: Boolean(roomReady()) });
+        if (result.project?.slug !== project.slug || result.project.name !== project.name) {
+          throw new Error('The new project could not be confirmed. Recheck before trying again.');
+        }
+        project = result.project;
+        projects.push(project);
+        renderProjects(project.slug);
+      }
+      const outcomes = linkStates.get(project.slug) || new Map();
+      linkStates.set(project.slug, outcomes);
+      let saved = 0;
+      for (const source of selected) {
+        try {
+          const result = await request(`/api/projects/${encodeURIComponent(project.slug)}/links`, {
+            url: source.url, label: source.title.slice(0, 200), monitor: source.monitorable,
+          });
+          outcomes.set(source.url, { added: true, message: result.link?.monitoring ? 'Added to monitoring' : 'Added as a reference' });
+          source.selected = false;
+          saved++;
+        } catch (error) {
+          outcomes.set(source.url, { added: false, message: error.message });
+        }
+      }
+      const missing = selected.length - saved;
+      const next = project.demo_chat_id ? '' : ' Connect Beeper to set up the chat.';
+      if (missing) status('apply-status', `${saved} saved. ${missing} ${missing === 1 ? 'source needs' : 'sources need'} a retry.`, 'error');
+      else status('apply-status', `${saved} ${saved === 1 ? 'source' : 'sources'} added to ${project.name}.${next}`, 'ok');
+    } catch (error) {
+      status('apply-status', error.message, 'error');
+    } finally {
+      busy = false;
+      [nameInput, slugInput].forEach((input) => { input.disabled = false; });
+      renderBeeper();
+      renderSources();
+    }
+  });
+
+  lookup('authorize').addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    status('beeper-status', 'Preparing Beeper sign-in…');
+    try {
+      const data = await request('/api/beeper/oauth/start', {});
+      const url = safeURL(data.authorize_url || data.auth_url);
+      if (!url) throw new Error(data.error || 'Beeper did not return a sign-in link.');
+      const openLink = lookup('authorize-link');
+      openLink.href = url.href;
+      openLink.hidden = false;
+      status('beeper-status', embedded ? 'Copy the sign-in link. After you connect, select Recheck.' : 'Open sign-in, then select Recheck.');
+    } catch (error) {
+      status('beeper-status', error.message, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  lookup('recheck').addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await loadState();
+      lookup('authorize-link').hidden = true;
+      status('beeper-status', '');
+    } catch (error) {
+      status('beeper-status', error.message, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  async function runBeeperAction(button, suffix) {
+    const project = currentProject();
+    if (!project || !roomReady()) return;
+    button.disabled = true;
+    status('beeper-status', suffix === 'beeper' ? 'Setting up the bot chat…' : 'Opening Beeper…');
+    try {
+      const result = await request(`/api/projects/${encodeURIComponent(project.slug)}/${suffix}`, {});
+      if (!result.ok) throw new Error(result.room?.message || result.message || 'Beeper could not complete that action.');
+      if (suffix === 'beeper') await loadState(project.slug);
+      status('beeper-status', suffix === 'beeper' ? 'Bot chat ready.' : 'Opened in Beeper.', 'ok');
+    } catch (error) {
+      status('beeper-status', error.message, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  lookup('setup-room').addEventListener('click', (event) => runBeeperAction(event.currentTarget, 'beeper'));
+  lookup('open-room').addEventListener('click', (event) => runBeeperAction(event.currentTarget, 'focus'));
+
+  loadState(requestedSlug).then(() => {
+    if (currentProject()) queryInput.value = currentProject().name;
+  }).catch((error) => {
+    status('project-status', error.message, 'error');
+    lookup('beeper-message').textContent = 'Connection status unavailable.';
+    lookup('recheck').hidden = false;
+  });
+</script>
+</body>
+</html>

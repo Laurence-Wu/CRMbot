@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -58,11 +59,13 @@ class Database:
                     metadata_json TEXT DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     last_synced_at TEXT,
-                    UNIQUE(source_type, identifier)
+                    last_read_ok INTEGER,
+                    UNIQUE(project_slug, source_type, identifier)
                 );
 
                 CREATE TABLE IF NOT EXISTS canonical_users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_slug TEXT NOT NULL DEFAULT 'hypit',
                     display_name TEXT NOT NULL,
                     aliases_json TEXT DEFAULT '[]',     -- list of {"channel": "...", "handle": "..."}
                     role_badges_json TEXT DEFAULT '[]', -- e.g. ["PR Contributor", "Commercial User", "Published Video"]
@@ -119,13 +122,14 @@ class Database:
                     is_sandbox INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL,
                     ingested_at TEXT NOT NULL,
-                    UNIQUE(source_type, external_id),
+                    UNIQUE(project_slug, source_type, external_id),
                     FOREIGN KEY(canonical_user_id) REFERENCES canonical_users(id),
                     FOREIGN KEY(topic_id) REFERENCES topics(id)
                 );
 
                 CREATE TABLE IF NOT EXISTS procedural_rules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_slug TEXT NOT NULL DEFAULT 'hypit',
                     rule_key TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 1,
                     rule_type TEXT NOT NULL,            -- non_goal | triage_noise | triage_faq | consolidation | drafting | watch
@@ -143,6 +147,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS semantic_facts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_slug TEXT NOT NULL DEFAULT 'hypit',
                     fact_key TEXT NOT NULL,
                     category TEXT NOT NULL,             -- version_focus | non_goal | module_owner | user_note
                     content TEXT NOT NULL,
@@ -154,6 +159,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS episodic_cases (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_slug TEXT NOT NULL DEFAULT 'hypit',
                     raw_message_id INTEGER,
                     sample_text TEXT NOT NULL,
                     channel TEXT NOT NULL,
@@ -205,7 +211,7 @@ class Database:
                     description TEXT DEFAULT '',
                     query_keywords TEXT DEFAULT '',     -- comma-separated discovery keywords
                     beeper_tag TEXT DEFAULT '',         -- Matrix tag e.g. u.hypit
-                    icon TEXT DEFAULT '🤖',             -- Group emoji icon
+                    icon TEXT DEFAULT '',             -- Group icon
                     persona TEXT DEFAULT '',            -- Custom agent persona / freedom instructions
                     matrix_homeserver TEXT DEFAULT '',  -- Per-bot Matrix homeserver (e.g. https://matrix.org)
                     matrix_user_id TEXT DEFAULT '',     -- Per-bot Matrix user ID (e.g. @hypit-bot:matrix.org)
@@ -215,18 +221,113 @@ class Database:
                     is_active INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS project_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_slug TEXT NOT NULL REFERENCES project_groups(slug) ON DELETE CASCADE,
+                    url TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT 'web',
+                    source_id INTEGER REFERENCES monitored_sources(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(project_slug, url)
+                );
+
+                CREATE TABLE IF NOT EXISTS beeper_reply_cards (
+                    token TEXT PRIMARY KEY,
+                    project_slug TEXT NOT NULL REFERENCES project_groups(slug) ON DELETE CASCADE,
+                    chat_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    transport TEXT NOT NULL,
+                    body_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    refresh_view TEXT,
+                    initial_view TEXT,
+                    UNIQUE(chat_id, message_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS project_channel_bindings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_slug TEXT NOT NULL REFERENCES project_groups(slug) ON DELETE CASCADE,
+                    platform TEXT NOT NULL,
+                    channel_key TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    token_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(project_slug, platform, channel_key)
+                );
                 """
             )
             self._ensure_column(conn, "monitored_sources", "project_slug", "TEXT NOT NULL DEFAULT 'hypit'")
+            self._ensure_column(conn, "monitored_sources", "last_read_ok", "INTEGER")
             self._ensure_column(conn, "topics", "project_slug", "TEXT NOT NULL DEFAULT 'hypit'")
             self._ensure_column(conn, "raw_messages", "project_slug", "TEXT NOT NULL DEFAULT 'hypit'")
             self._ensure_column(conn, "drafts", "project_slug", "TEXT NOT NULL DEFAULT 'hypit'")
             self._ensure_column(conn, "command_history", "project_slug", "TEXT NOT NULL DEFAULT 'hypit'")
-            self._ensure_column(conn, "project_groups", "icon", "TEXT DEFAULT '🤖'")
+            self._ensure_column(conn, "project_groups", "icon", "TEXT DEFAULT ''")
             self._ensure_column(conn, "project_groups", "persona", "TEXT DEFAULT ''")
             self._ensure_column(conn, "project_groups", "matrix_homeserver", "TEXT DEFAULT ''")
             self._ensure_column(conn, "project_groups", "matrix_user_id", "TEXT DEFAULT ''")
             self._ensure_column(conn, "project_groups", "matrix_access_token", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "beeper_reply_cards", "refresh_view", "TEXT")
+            self._ensure_column(conn, "beeper_reply_cards", "initial_view", "TEXT")
+            for table in ("canonical_users", "procedural_rules", "semantic_facts", "episodic_cases"):
+                self._ensure_column(conn, table, "project_slug", "TEXT NOT NULL DEFAULT 'hypit'")
+            self._migrate_project_source_keys(conn)
+            self._migrate_project_memory(conn)
+            conn.execute("UPDATE project_groups SET icon = '' WHERE TRIM(icon) = '🤖'")
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS raw_signals_by_project_topic
+                   ON raw_messages(project_slug, topic_id, created_at DESC) WHERE triage_pool = 'signal'"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS live_signals_by_project_time
+                   ON raw_messages(project_slug, created_at DESC, id DESC)
+                   WHERE triage_pool = 'signal' AND is_sandbox = 0"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS topics_by_project_status_activity
+                   ON topics(project_slug, status, last_activity_at DESC)"""
+            )
+
+    @staticmethod
+    def _migrate_project_source_keys(conn: sqlite3.Connection) -> None:
+        """Replace legacy global uniqueness while keeping row IDs and dependent records."""
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for table, key in (("monitored_sources", "identifier"), ("raw_messages", "external_id")):
+                ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
+                scoped, changed = re.subn(
+                    rf"\bUNIQUE\s*\(\s*source_type\s*,\s*{key}\s*\)",
+                    f"UNIQUE(project_slug, source_type, {key})",
+                    ddl,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                if not changed:
+                    continue
+                temporary = f"{table}__project_scope"
+                sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
+                dependents = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+                    (table,),
+                ).fetchall()
+                columns = ", ".join('"' + r["name"].replace('"', '""') + '"' for r in conn.execute(f'PRAGMA table_info("{table}")'))
+                conn.execute(f'CREATE TABLE "{temporary}" ' + scoped[scoped.index("("):])
+                conn.execute(f'INSERT INTO "{temporary}" ({columns}) SELECT {columns} FROM "{table}"')
+                conn.execute(f'DROP TABLE "{table}"')
+                conn.execute(f'ALTER TABLE "{temporary}" RENAME TO "{table}"')
+                for statement in dependents:
+                    conn.execute(statement["sql"])
+                if sequence:
+                    conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?", (sequence["seq"], table))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
@@ -234,9 +335,52 @@ class Database:
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
+    @staticmethod
+    def _migrate_project_memory(conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """UPDATE episodic_cases AS c SET project_slug = r.project_slug
+               FROM raw_messages AS r WHERE c.raw_message_id = r.id AND c.project_slug != r.project_slug"""
+        )
+        shared = conn.execute(
+            """SELECT DISTINCT u.id, r.project_slug AS destination
+               FROM raw_messages r JOIN canonical_users u ON u.id = r.canonical_user_id
+               WHERE r.project_slug != u.project_slug"""
+        ).fetchall()
+        stats_ids: set[int] = set()
+        for row in shared:
+            user_id, destination = row["id"], row["destination"]
+            clone_id = conn.execute(
+                """INSERT INTO canonical_users
+                       (project_slug, display_name, aliases_json, valid_from, invalidated_at)
+                   SELECT ?, display_name, aliases_json, valid_from, invalidated_at
+                   FROM canonical_users WHERE id = ?""",
+                (destination, user_id),
+            ).lastrowid
+            conn.execute(
+                "UPDATE raw_messages SET canonical_user_id = ? WHERE canonical_user_id = ? AND project_slug = ?",
+                (clone_id, user_id, destination),
+            )
+            stats_ids.update((user_id, clone_id))
+        for user_id in stats_ids:
+            counts = conn.execute(
+                """SELECT COUNT(CASE WHEN r.triage_pool = 'signal' THEN 1 END),
+                          COUNT(CASE WHEN r.triage_pool = 'noise' THEN 1 END),
+                          COUNT(CASE WHEN t.status = 'adopted' THEN 1 END)
+                   FROM raw_messages r LEFT JOIN topics t ON r.topic_id = t.id AND r.project_slug = t.project_slug
+                   WHERE r.canonical_user_id = ?""",
+                (user_id,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE canonical_users SET signal_count = ?, noise_count = ?, adopted_count = ? WHERE id = ?",
+                (*counts, user_id),
+            )
+
     def _seed_defaults(self) -> None:
         now = utcnow_iso()
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            initialized = conn.execute("SELECT 1 FROM project_groups LIMIT 1").fetchone() is not None
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
@@ -283,18 +427,16 @@ class Database:
                     0,
                 ),
             ]
-            for slug, name, desc, kws, btag, icon, persona, d_cid, g_cid, is_act in default_groups:
-                conn.execute(
+            seeded_slugs = {row["slug"] for row in conn.execute("SELECT slug FROM project_groups")}
+            missing_groups = [group for group in default_groups if group[0] not in seeded_slugs]
+            if missing_groups:
+                conn.executemany(
                     """
-                    INSERT OR IGNORE INTO project_groups
+                    INSERT INTO project_groups
                     (slug, name, description, query_keywords, beeper_tag, icon, persona, demo_chat_id, github_feed_chat_id, is_active, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (slug, name, desc, kws, btag, icon, persona, d_cid, g_cid, is_act, now),
-                )
-                conn.execute(
-                    "UPDATE project_groups SET icon = ? WHERE slug = ? AND (icon IS NULL OR icon = '' OR icon = '🤖')",
-                    (icon, slug),
+                    [(*group, now) for group in missing_groups],
                 )
 
             default_sources = [
@@ -384,21 +526,15 @@ class Database:
                     json.dumps({"default": True, "username": "Vincentwei1021", "mode": "all_repos"}),
                 ),
             ]
-            for pslug, stype, ident, dname, desc, url, meta_json in default_sources:
-                conn.execute(
+            if not initialized:
+                conn.executemany(
                     """
                     INSERT OR IGNORE INTO monitored_sources
                     (project_slug, source_type, identifier, display_name, description, url, enabled, metadata_json, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
-                    (pslug, stype, ident, dname, desc, url, meta_json, now),
+                    [(*source, now) for source in default_sources],
                 )
-            conn.execute(
-                "UPDATE monitored_sources SET project_slug = 'agent-reach' WHERE identifier IN ('Panniantong/Agent-Reach', '1560870127292121099')"
-            )
-            conn.execute(
-                "UPDATE monitored_sources SET project_slug = 'vincentwei1021' WHERE source_type = 'github_user' AND identifier = 'Vincentwei1021'"
-            )
 
             existing_rules = conn.execute("SELECT COUNT(*) FROM procedural_rules").fetchone()[0]
             if existing_rules == 0:
@@ -495,33 +631,98 @@ class Database:
             return str(DEFAULT_SETTINGS.get(key, default))
 
     def set_setting(self, key: str, value: str) -> None:
-        now = utcnow_iso()
         with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (key, str(value), now),
+            self._write_settings(conn, {key: value})
+
+    @staticmethod
+    def write_monitored_source(
+        conn: sqlite3.Connection,
+        project_slug: str,
+        source_type: str,
+        identifier: str,
+        display_name: str,
+        *,
+        description: str = "",
+        url: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        slug = project_slug.strip().lower()
+        if not conn.execute("SELECT 1 FROM project_groups WHERE slug = ?", (slug,)).fetchone():
+            raise ValueError(f"未找到项目组: {slug}")
+        if source_type in {"github_repo", "github_user", "x_handle", "reddit_subreddit"}:
+            existing = conn.execute(
+                """SELECT identifier FROM monitored_sources
+                   WHERE project_slug = ? AND source_type = ? AND identifier = ? COLLATE NOCASE
+                   ORDER BY id LIMIT 1""",
+                (slug, source_type, identifier),
+            ).fetchone()
+            identifier = existing["identifier"] if existing else identifier.lower()
+        row = conn.execute(
+            """
+            INSERT INTO monitored_sources
+                (project_slug, source_type, identifier, display_name, description, url, enabled, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT(project_slug, source_type, identifier) DO UPDATE SET
+                enabled = 1,
+                display_name = excluded.display_name,
+                description = CASE WHEN excluded.description != '' THEN excluded.description ELSE monitored_sources.description END,
+                url = CASE WHEN excluded.url != '' THEN excluded.url ELSE monitored_sources.url END,
+                metadata_json = json_patch(COALESCE(monitored_sources.metadata_json, '{}'), excluded.metadata_json)
+            RETURNING *
+            """,
+            (slug, source_type, identifier, display_name, description, url, json.dumps(metadata or {}, ensure_ascii=False), utcnow_iso()),
+        ).fetchone()
+        source = dict(row)
+        source["metadata"] = json.loads(source.pop("metadata_json") or "{}")
+        source["enabled"] = bool(source["enabled"])
+        return source
+
+    def upsert_monitored_source(
+        self,
+        project_slug: str,
+        source_type: str,
+        identifier: str,
+        display_name: str,
+        *,
+        description: str = "",
+        url: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self.connect() as conn:
+            return self.write_monitored_source(
+                conn, project_slug, source_type, identifier, display_name,
+                description=description, url=url, metadata=metadata,
             )
+
+    @staticmethod
+    def _write_settings(conn: sqlite3.Connection, settings: dict[str, str]) -> None:
+        now = utcnow_iso()
+        conn.executemany(
+            """
+            INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            [(key, str(value), now) for key, value in settings.items()],
+        )
 
     def list_project_groups(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM project_groups ORDER BY is_active DESC, id ASC"
             ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["is_active"] = bool(d["is_active"])
-                d["keywords"] = [k.strip() for k in (d.get("query_keywords") or "").split(",") if k.strip()]
-                creds = self._resolve_matrix_creds(d)
-                d["matrix_homeserver"] = creds["homeserver"]
-                d["matrix_user_id"] = creds["user_id"]
-                d["matrix_configured"] = bool(creds["homeserver"] and creds["user_id"] and creds["access_token"])
-                d.pop("matrix_access_token", None)
-                out.append(d)
-            return out
+            return [self._public_project(row) for row in rows]
+
+    @classmethod
+    def _public_project(cls, row: sqlite3.Row) -> dict[str, Any]:
+        project = dict(row)
+        project["is_active"] = bool(project["is_active"])
+        project["keywords"] = [part.strip() for part in (project.get("query_keywords") or "").split(",") if part.strip()]
+        creds = cls._resolve_matrix_creds(project)
+        project["matrix_homeserver"] = creds["homeserver"]
+        project["matrix_user_id"] = creds["user_id"]
+        project["matrix_configured"] = bool(creds["homeserver"] and creds["user_id"] and creds["access_token"])
+        project.pop("matrix_access_token", None)
+        return project
 
     def get_active_project_group(self) -> dict[str, Any]:
         groups = self.list_project_groups()
@@ -550,43 +751,44 @@ class Database:
         name: str,
         description: str = "",
         query_keywords: str = "",
-        icon: str = "🤖",
+        icon: str = "",
         persona: str = "",
         activate: bool = True,
+        preserve_existing: bool = False,
     ) -> dict[str, Any]:
         clean_slug = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "-" for ch in slug.strip().lower()).strip("-_")
         if not clean_slug:
             raise ValueError("项目分组 slug 不能为空")
         beeper_tag = f"u.{clean_slug}"
         kw = query_keywords.strip() or clean_slug
-        clean_icon = (icon or "🤖").strip() or "🤖"
+        clean_icon = (icon or "").replace("🤖", "").strip()
         now = utcnow_iso()
+        conflict = "DO NOTHING" if preserve_existing else """
+            DO UPDATE SET name = excluded.name,
+                          description = excluded.description,
+                          query_keywords = excluded.query_keywords,
+                          icon = excluded.icon,
+                          persona = CASE WHEN excluded.persona != '' THEN excluded.persona ELSE project_groups.persona END
+        """
         with self.connect() as conn:
-            if activate:
-                conn.execute("UPDATE project_groups SET is_active = 0")
             conn.execute(
-                """
+                f"""
                 INSERT INTO project_groups
                 (slug, name, description, query_keywords, beeper_tag, icon, persona, demo_chat_id, github_feed_chat_id, is_active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)
-                ON CONFLICT(slug) DO UPDATE SET
-                    name = excluded.name,
-                    description = excluded.description,
-                    query_keywords = excluded.query_keywords,
-                    icon = excluded.icon,
-                    persona = CASE WHEN excluded.persona != '' THEN excluded.persona ELSE project_groups.persona END,
-                    is_active = CASE WHEN excluded.is_active = 1 THEN 1 ELSE project_groups.is_active END
+                VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 0, ?)
+                ON CONFLICT(slug) {conflict}
                 """,
-                (clean_slug, name.strip() or clean_slug, description.strip(), kw, beeper_tag, clean_icon, persona.strip(), 1 if activate else 0, now),
+                (clean_slug, name.strip() or clean_slug, description.strip(), kw, beeper_tag, clean_icon, persona.strip(), now),
             )
+            if activate:
+                conn.execute("UPDATE project_groups SET is_active = (slug = ?)", (clean_slug,))
             row = conn.execute("SELECT * FROM project_groups WHERE slug = ?", (clean_slug,)).fetchone()
-        group = dict(row)
-        group["is_active"] = bool(group["is_active"])
-        group["keywords"] = [k.strip() for k in (group.get("query_keywords") or "").split(",") if k.strip()]
-        if activate:
-            self.set_setting("beeper_demo_chat_id", group.get("demo_chat_id", ""))
-            self.set_setting("beeper_github_feed_chat_id", group.get("github_feed_chat_id", ""))
-        return group
+            if activate:
+                self._write_settings(conn, {
+                    "beeper_demo_chat_id": row["demo_chat_id"],
+                    "beeper_github_feed_chat_id": row["github_feed_chat_id"],
+                })
+        return self._public_project(row)
 
     def update_project_group(
         self,
@@ -612,7 +814,7 @@ class Database:
             params.append(description.strip())
         if icon is not None:
             updates.append("icon = ?")
-            params.append(icon.strip() or "🤖")
+            params.append(icon.replace("🤖", "").strip())
         if persona is not None:
             updates.append("persona = ?")
             params.append(persona.strip())
@@ -690,15 +892,13 @@ class Database:
             row = conn.execute("SELECT * FROM project_groups WHERE slug = ?", (clean_slug,)).fetchone()
             if not row:
                 raise ValueError(f"未找到项目分组：{clean_slug}")
-            conn.execute("UPDATE project_groups SET is_active = 0")
-            conn.execute("UPDATE project_groups SET is_active = 1 WHERE slug = ?", (clean_slug,))
+            conn.execute("UPDATE project_groups SET is_active = (slug = ?)", (clean_slug,))
             updated = conn.execute("SELECT * FROM project_groups WHERE slug = ?", (clean_slug,)).fetchone()
-        group = dict(updated)
-        group["is_active"] = True
-        group["keywords"] = [k.strip() for k in (group.get("query_keywords") or "").split(",") if k.strip()]
-        self.set_setting("beeper_demo_chat_id", group.get("demo_chat_id", ""))
-        self.set_setting("beeper_github_feed_chat_id", group.get("github_feed_chat_id", ""))
-        return group
+            self._write_settings(conn, {
+                "beeper_demo_chat_id": updated["demo_chat_id"],
+                "beeper_github_feed_chat_id": updated["github_feed_chat_id"],
+            })
+        return self._public_project(updated)
 
     def update_project_group_rooms(
         self,
@@ -709,30 +909,34 @@ class Database:
     ) -> dict[str, Any]:
         clean_slug = slug.strip().lower()
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM project_groups WHERE slug = ?", (clean_slug,)).fetchone()
             if not row:
                 raise ValueError(f"未找到项目分组：{clean_slug}")
             new_demo = row["demo_chat_id"] if demo_chat_id is None else demo_chat_id.strip()
             new_gh = row["github_feed_chat_id"] if github_feed_chat_id is None else github_feed_chat_id.strip()
+            room_ids = {value for value in (new_demo, new_gh) if value}
+            for room_id in room_ids:
+                if conn.execute(
+                    "SELECT 1 FROM project_groups WHERE slug != ? AND (demo_chat_id = ? OR github_feed_chat_id = ?)",
+                    (clean_slug, room_id, room_id),
+                ).fetchone():
+                    raise ValueError("该 Beeper 房间已绑定另一个项目")
             conn.execute(
                 "UPDATE project_groups SET demo_chat_id = ?, github_feed_chat_id = ? WHERE slug = ?",
                 (new_demo, new_gh, clean_slug),
             )
             updated = conn.execute("SELECT * FROM project_groups WHERE slug = ?", (clean_slug,)).fetchone()
-        group = dict(updated)
-        group["is_active"] = bool(group["is_active"])
-        group["keywords"] = [k.strip() for k in (group.get("query_keywords") or "").split(",") if k.strip()]
-        if group["is_active"]:
-            self.set_setting("beeper_demo_chat_id", new_demo)
-            self.set_setting("beeper_github_feed_chat_id", new_gh)
-        return group
+            settings = {f"beeper_demo_chat_id_{clean_slug}": new_demo, f"beeper_github_feed_chat_id_{clean_slug}": new_gh}
+            if updated["is_active"]:
+                settings.update({"beeper_demo_chat_id": new_demo, "beeper_github_feed_chat_id": new_gh})
+            self._write_settings(conn, settings)
+        return self._public_project(updated)
 
     def get_project_group(self, slug: str) -> dict[str, Any] | None:
-        clean_slug = slug.strip().lower()
-        for g in self.list_project_groups():
-            if g["slug"] == clean_slug:
-                return g
-        return None
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM project_groups WHERE slug = ?", (slug.strip().lower(),)).fetchone()
+        return self._public_project(row) if row else None
 
     def get_project_group_by_chat_id(self, chat_id: str) -> dict[str, Any] | None:
         cid = (chat_id or "").strip()
@@ -743,11 +947,60 @@ class Database:
                 return g
         return None
 
-    def clear_project_history(self, project_slug: str) -> dict[str, Any]:
-        """Clear all ingested messages, topics, drafts, command history, and feed delivery logs for a project while preserving sources, rules, and Beeper rooms."""
+    def _replace_project_conversation(
+        self, conn: sqlite3.Connection, slug: str, group: sqlite3.Row | None, replacement_room_ids: dict[str, str],
+    ) -> tuple[str, str]:
+        old_room = group["demo_chat_id"] if group else ""
+        if not old_room or replacement_room_ids.keys() != {old_room}:
+            raise ValueError("Project conversation changed during rotation")
+        new_room = replacement_room_ids[old_room]
+        if not new_room or new_room in (old_room, group["github_feed_chat_id"]) or conn.execute(
+            "SELECT 1 FROM project_groups WHERE slug != ? AND (demo_chat_id = ? OR github_feed_chat_id = ?)",
+            (slug, new_room, new_room),
+        ).fetchone():
+            raise ValueError("The replacement Beeper conversation is already reserved")
+        conn.execute("UPDATE project_groups SET demo_chat_id = ? WHERE slug = ?", (new_room, slug))
+        conn.execute(
+            "DELETE FROM settings WHERE key IN (?, ?)",
+            (f"agent_watermark_{old_room}", f"agent_watermark_{new_room}"),
+        )
+        settings = {f"beeper_demo_chat_id_{slug}": new_room}
+        if group["is_active"]:
+            settings["beeper_demo_chat_id"] = new_room
+        self._write_settings(conn, settings)
+        return old_room, new_room
+
+    def clear_command_history(
+        self, project_slug: str, *, replacement_room_ids: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Empty the agent conversation and optionally transfer the existing room's feed receipts."""
         slug = project_slug.strip().lower()
-        group = self.get_project_group(slug)
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if replacement_room_ids:
+                group = conn.execute(
+                    "SELECT demo_chat_id, github_feed_chat_id, is_active FROM project_groups WHERE slug = ?", (slug,),
+                ).fetchone()
+                old_room, new_room = self._replace_project_conversation(conn, slug, group, replacement_room_ids)
+                conn.execute("UPDATE OR IGNORE beeper_feed_deliveries SET chat_id = ? WHERE chat_id = ?", (new_room, old_room))
+                conn.execute("DELETE FROM beeper_feed_deliveries WHERE chat_id = ?", (old_room,))
+            count = conn.execute("DELETE FROM command_history WHERE project_slug = ?", (slug,)).rowcount
+        return {"ok": True, "project_slug": slug, "deleted": {"command_history": count}}
+
+    def clear_project_history(
+        self, project_slug: str, *, replacement_room_ids: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Clear project history and commit a new active room in the same transaction."""
+        slug = project_slug.strip().lower()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            group = conn.execute(
+                "SELECT demo_chat_id, github_feed_chat_id, is_active FROM project_groups WHERE slug = ?",
+                (slug,),
+            ).fetchone()
+            active_room = group["demo_chat_id"] if group else ""
+            if replacement_room_ids:
+                self._replace_project_conversation(conn, slug, group, replacement_room_ids)
             d_cnt = conn.execute(
                 "DELETE FROM drafts WHERE project_slug = ? OR topic_id IN (SELECT id FROM topics WHERE project_slug = ?)",
                 (slug, slug),
@@ -755,13 +1008,7 @@ class Database:
             m_cnt = conn.execute("DELETE FROM raw_messages WHERE project_slug = ?", (slug,)).rowcount
             t_cnt = conn.execute("DELETE FROM topics WHERE project_slug = ?", (slug,)).rowcount
             c_cnt = conn.execute("DELETE FROM command_history WHERE project_slug = ?", (slug,)).rowcount
-            f_cnt = 0
-            if group:
-                room_ids = [cid for cid in (group.get("demo_chat_id"), group.get("github_feed_chat_id")) if cid]
-                for rid in room_ids:
-                    f_cnt += conn.execute(
-                        "DELETE FROM beeper_feed_deliveries WHERE chat_id = ?", (rid,)
-                    ).rowcount
+            f_cnt = conn.execute("DELETE FROM beeper_feed_deliveries WHERE chat_id = ?", (active_room,)).rowcount if active_room else 0
         return {
             "ok": True,
             "project_slug": slug,

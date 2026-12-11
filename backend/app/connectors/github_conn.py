@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import subprocess
+import time
 from typing import Any
 
 import httpx
@@ -22,6 +24,10 @@ class GitHubConnector:
     def __init__(self, database: Database):
         self.db = database
         self._cached_gh_token: str | None = None
+        self._overview_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def clear_cache(self) -> None:
+        self._overview_cache.clear()
 
     def get_token(self) -> str:
         setting_token = self.db.get_setting("github_token", "").strip()
@@ -96,7 +102,32 @@ class GitHubConnector:
         results.sort(key=lambda r: (r["identifier"] != "hypit-ai/hypit", -r["stars"]))
         return results[:15]
 
-    async def fetch_repo_signals(self, repo: str, limit_prs: int = 8, limit_issues: int = 10) -> list[dict[str, Any]]:
+    def _stored_pr_metadata(self, project_slug: str | None, external_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Reuse enrichment only for PRs ingestion will deduplicate within this project."""
+        if not project_slug or not external_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in external_ids)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"""SELECT external_id, metadata_json FROM raw_messages
+                    WHERE project_slug = ? AND source_type = 'github_pr' AND is_sandbox = 0
+                    AND external_id IN ({placeholders}) AND json_valid(metadata_json)""",
+                (project_slug, *external_ids),
+            ).fetchall()
+        stored: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            metadata = json.loads(row["metadata_json"])
+            if (
+                isinstance(metadata, dict)
+                and all(isinstance(metadata.get(key), int) for key in ("additions", "deletions", "changed_files"))
+                and isinstance(metadata.get("filenames"), list)
+            ):
+                stored[row["external_id"]] = metadata
+        return stored
+
+    async def fetch_repo_signals(
+        self, repo: str, limit_prs: int = 8, limit_issues: int = 10, *, project_slug: str | None = None
+    ) -> list[dict[str, Any]]:
         """Pull open PRs (with diff fingerprint & author history) and open Issues."""
         items: list[dict[str, Any]] = []
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -106,55 +137,28 @@ class GitHubConnector:
                 params={"state": "open", "per_page": limit_prs, "sort": "updated", "direction": "desc"},
             )
             if pr_resp.status_code == 200:
-                prs = pr_resp.json()
-                for pr in prs[:limit_prs]:
+                prs = pr_resp.json()[:limit_prs]
+                stored = self._stored_pr_metadata(project_slug, [f"{repo}#pr-{pr['number']}" for pr in prs])
+                for pr in prs:
                     num = pr["number"]
+                    external_id = f"{repo}#pr-{num}"
                     author = (pr.get("user") or {}).get("login", "unknown")
-                    detail_resp = await client.get(
-                        f"https://api.github.com/repos/{repo}/pulls/{num}",
-                        headers=self._headers(),
-                    )
-                    detail = detail_resp.json() if detail_resp.status_code == 200 else pr
-                    files_resp = await client.get(
-                        f"https://api.github.com/repos/{repo}/pulls/{num}/files",
-                        headers=self._headers(),
-                        params={"per_page": 30},
-                    )
-                    files = files_resp.json() if files_resp.status_code == 200 and isinstance(files_resp.json(), list) else []
-                    filenames = [f.get("filename", "") for f in files]
-                    additions = int(detail.get("additions", 0))
-                    deletions = int(detail.get("deletions", 0))
-                    changed_files = int(detail.get("changed_files", len(filenames)))
-
-                    docs_only = bool(filenames) and all(
-                        fn.lower().endswith((".md", ".mdx", ".txt")) or "docs/" in fn.lower() for fn in filenames
-                    )
-                    has_tests = any(
-                        "test" in fn.lower() or "spec" in fn.lower() or "__tests__" in fn.lower() for fn in filenames
-                    )
+                    enrichment = stored.get(external_id)
+                    if enrichment is None:
+                        enrichment = await self._fetch_repo_pr_enrichment(client, repo, pr, author)
                     body_text = (pr.get("body") or "").strip()
                     lower_all = f"{pr.get('title', '')} {body_text}".lower()
-                    suspected_ai_slop = (
-                        any(p in lower_all for p in AI_SLOP_PHRASES)
-                        or (docs_only and additions + deletions <= 8 and not has_tests)
+                    additions = enrichment.get("additions", 0)
+                    deletions = enrichment.get("deletions", 0)
+                    docs_only = enrichment.get("docs_only", False)
+                    has_tests = enrichment.get("has_tests", False)
+                    suspected_ai_slop = any(p in lower_all for p in AI_SLOP_PHRASES) or (
+                        docs_only and additions + deletions <= 8 and not has_tests
                     )
-
-                    prior_merged = 0
-                    try:
-                        hist_resp = await client.get(
-                            "https://api.github.com/search/issues",
-                            headers=self._headers(),
-                            params={"q": f"repo:{repo} is:pr is:merged author:{author}", "per_page": 1},
-                        )
-                        if hist_resp.status_code == 200:
-                            prior_merged = int(hist_resp.json().get("total_count", 0))
-                    except Exception:
-                        prior_merged = 0
-
                     items.append(
                         {
                             "source_type": "github_pr",
-                            "external_id": f"{repo}#pr-{num}",
+                            "external_id": external_id,
                             "channel_name": f"{repo} (PR)",
                             "url": pr.get("html_url", ""),
                             "author_handle": author,
@@ -167,12 +171,12 @@ class GitHubConnector:
                                 "pr_number": num,
                                 "additions": additions,
                                 "deletions": deletions,
-                                "changed_files": changed_files,
-                                "filenames": filenames[:12],
+                                "changed_files": enrichment.get("changed_files", 0),
+                                "filenames": enrichment.get("filenames", []),
                                 "docs_only": docs_only,
                                 "has_tests": has_tests,
                                 "suspected_ai_slop": suspected_ai_slop,
-                                "author_prior_merged_prs": prior_merged,
+                                "author_prior_merged_prs": enrichment.get("author_prior_merged_prs", 0),
                                 "labels": [lb.get("name", "") for lb in pr.get("labels", [])],
                             },
                         }
@@ -183,6 +187,8 @@ class GitHubConnector:
                 headers=self._headers(),
                 params={"state": "open", "per_page": limit_issues + 8, "sort": "updated", "direction": "desc"},
             )
+            if pr_resp.status_code != 200 and iss_resp.status_code != 200:
+                raise RuntimeError(f"GitHub 无法读取此仓库（HTTP {pr_resp.status_code}/{iss_resp.status_code}）。")
             if iss_resp.status_code == 200:
                 count = 0
                 for iss in iss_resp.json():
@@ -215,9 +221,58 @@ class GitHubConnector:
                     )
         return items
 
-    async def fetch_user_repos_overview(self, username: str, limit: int = 100) -> dict[str, Any]:
+    async def _fetch_repo_pr_enrichment(
+        self, client: httpx.AsyncClient, repo: str, pr: dict[str, Any], author: str
+    ) -> dict[str, Any]:
+        url = f"https://api.github.com/repos/{repo}/pulls/{pr['number']}"
+        detail_resp = await client.get(url, headers=self._headers())
+        detail = detail_resp.json() if detail_resp.status_code == 200 else pr
+        files_resp = await client.get(f"{url}/files", headers=self._headers(), params={"per_page": 30})
+        files = files_resp.json() if files_resp.status_code == 200 else []
+        filenames = [file.get("filename", "") for file in files] if isinstance(files, list) else []
+        docs_only = bool(filenames) and all(
+            fn.lower().endswith((".md", ".mdx", ".txt")) or "docs/" in fn.lower() for fn in filenames
+        )
+        has_tests = any("test" in fn.lower() or "spec" in fn.lower() or "__tests__" in fn.lower() for fn in filenames)
+        prior_merged = 0
+        try:
+            history = await client.get(
+                "https://api.github.com/search/issues",
+                headers=self._headers(),
+                params={"q": f"repo:{repo} is:pr is:merged author:{author}", "per_page": 1},
+            )
+            if history.status_code == 200:
+                prior_merged = int(history.json().get("total_count", 0))
+        except Exception:
+            pass
+        return {
+            "additions": int(detail.get("additions", 0)),
+            "deletions": int(detail.get("deletions", 0)),
+            "changed_files": int(detail.get("changed_files", len(filenames))),
+            "filenames": filenames[:12],
+            "docs_only": docs_only,
+            "has_tests": has_tests,
+            "author_prior_merged_prs": prior_merged,
+        }
+
+    @staticmethod
+    def _user_listing_payload(response: httpx.Response, operation: str) -> Any:
+        if response.status_code != 200:
+            raise RuntimeError(f"GitHub {operation} failed (HTTP {response.status_code}).")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ValueError(f"GitHub {operation} returned invalid JSON.") from exc
+
+    async def fetch_user_repos_overview(self, username: str, limit: int = 100, *, bypass_cache: bool = False) -> dict[str, Any]:
         """Fetch all public repositories owned by a GitHub user (sorted by most recently updated)."""
         clean_user = username.strip().lstrip("@")
+        cache_key = f"{clean_user.lower()}:{limit}"
+        now = time.monotonic()
+        if not bypass_cache and cache_key in self._overview_cache:
+            ts, cached = self._overview_cache[cache_key]
+            if now - ts < 120.0:
+                return cached
         repos_out: list[dict[str, Any]] = []
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(
@@ -225,28 +280,30 @@ class GitHubConnector:
                 headers=self._headers(),
                 params={"per_page": min(limit, 100), "sort": "updated", "direction": "desc", "type": "owner"},
             )
-            if resp.status_code == 200 and isinstance(resp.json(), list):
-                for r in resp.json():
-                    repos_out.append(
-                        {
-                            "full_name": r.get("full_name", ""),
-                            "name": r.get("name", ""),
-                            "description": r.get("description") or "",
-                            "stars": int(r.get("stargazers_count", 0) or 0),
-                            "forks": int(r.get("forks_count", 0) or 0),
-                            "open_issues": int(r.get("open_issues_count", 0) or 0),
-                            "language": r.get("language") or "",
-                            "fork": bool(r.get("fork", False)),
-                            "archived": bool(r.get("archived", False)),
-                            "pushed_at": r.get("pushed_at") or r.get("updated_at") or "",
-                            "html_url": r.get("html_url", ""),
-                        }
-                    )
+        repos = self._user_listing_payload(resp, "repository overview")
+        if not isinstance(repos, list) or any(not isinstance(repo, dict) for repo in repos):
+            raise ValueError("GitHub repository overview returned an invalid repository list.")
+        for r in repos:
+            repos_out.append(
+                {
+                    "full_name": r.get("full_name", ""),
+                    "name": r.get("name", ""),
+                    "description": r.get("description") or "",
+                    "stars": int(r.get("stargazers_count", 0) or 0),
+                    "forks": int(r.get("forks_count", 0) or 0),
+                    "open_issues": int(r.get("open_issues_count", 0) or 0),
+                    "language": r.get("language") or "",
+                    "fork": bool(r.get("fork", False)),
+                    "archived": bool(r.get("archived", False)),
+                    "pushed_at": r.get("pushed_at") or r.get("updated_at") or "",
+                    "html_url": r.get("html_url", ""),
+                }
+            )
         non_forks = [r for r in repos_out if not r["fork"]]
         total_stars = sum(r["stars"] for r in repos_out)
         open_issues_sum = sum(r["open_issues"] for r in repos_out)
         repos_by_stars = sorted(non_forks or repos_out, key=lambda x: (-x["stars"], x["pushed_at"]))
-        return {
+        result = {
             "username": clean_user,
             "total_repos": len(repos_out),
             "non_fork_repos": len(non_forks),
@@ -255,15 +312,16 @@ class GitHubConnector:
             "repos": repos_out,
             "top_repos": repos_by_stars[:15],
         }
+        self._overview_cache[cache_key] = (time.monotonic(), result)
+        return result
 
     async def fetch_user_all_repos_signals(
-        self, username: str, *, limit: int = 25, enrich_prs: int = 6
+        self, username: str, *, limit: int = 25, enrich_prs: int = 6, project_slug: str | None = None
     ) -> dict[str, Any]:
         """Monitor ALL repositories of a GitHub user in a rate-limit-friendly way via Search API + PR diff enrichment."""
         clean_user = username.strip().lstrip("@")
         overview = await self.fetch_user_repos_overview(clean_user)
         items: list[dict[str, Any]] = []
-        total_open_matches = 0
         enriched_pr_count = 0
 
         async with httpx.AsyncClient(timeout=18.0) as client:
@@ -277,13 +335,18 @@ class GitHubConnector:
                     "per_page": min(limit, 50),
                 },
             )
-            if resp.status_code != 200:
-                return {"items": [], "overview": overview, "total_open_matches": 0}
-            payload = resp.json()
-            total_open_matches = int(payload.get("total_count", 0) or 0)
-            raw_items = payload.get("items") or []
-
-            for raw in raw_items:
+            payload = self._user_listing_payload(resp, "issue and PR search")
+            if (
+                not isinstance(payload, dict)
+                or type(payload.get("total_count")) is not int
+                or payload["total_count"] < 0
+                or not isinstance(payload.get("items"), list)
+                or any(not isinstance(item, dict) for item in payload["items"])
+            ):
+                raise ValueError("GitHub issue and PR search returned invalid results.")
+            total_open_matches = payload["total_count"]
+            records = []
+            for raw in payload["items"]:
                 repo_url = str(raw.get("repository_url") or "")
                 repo = (
                     repo_url.split("/repos/", 1)[1].strip("/")
@@ -291,6 +354,12 @@ class GitHubConnector:
                     else f"{clean_user}/unknown"
                 )
                 num = int(raw.get("number") or 0)
+                records.append((repo, num, raw))
+            stored = self._stored_pr_metadata(
+                project_slug, [f"{repo}#pr-{num}" for repo, num, raw in records if "pull_request" in raw],
+            )
+
+            for repo, num, raw in records:
                 author = (raw.get("user") or {}).get("login", "unknown")
                 title_text = raw.get("title") or ""
                 body_text = (raw.get("body") or "").strip()
@@ -298,15 +367,18 @@ class GitHubConnector:
                 labels = [lb.get("name", "") for lb in (raw.get("labels") or []) if isinstance(lb, dict)]
 
                 if is_pr:
-                    additions = 0
-                    deletions = 0
-                    changed_files = 0
-                    filenames: list[str] = []
-                    docs_only = False
-                    has_tests = False
-                    suspected_ai_slop = False
-                    if enriched_pr_count < enrich_prs and num > 0:
+                    external_id = f"{repo}#pr-{num}"
+                    saved = stored.get(external_id, {})
+                    additions = saved.get("additions", 0)
+                    deletions = saved.get("deletions", 0)
+                    changed_files = saved.get("changed_files", 0)
+                    filenames: list[str] = saved.get("filenames", [])
+                    docs_only = saved.get("docs_only", False)
+                    has_tests = saved.get("has_tests", False)
+                    should_enrich = enriched_pr_count < enrich_prs and num > 0
+                    if should_enrich:
                         enriched_pr_count += 1
+                    if should_enrich and external_id not in stored:
                         try:
                             d_resp = await client.get(
                                 f"https://api.github.com/repos/{repo}/pulls/{num}",
@@ -344,7 +416,7 @@ class GitHubConnector:
                     items.append(
                         {
                             "source_type": "github_pr",
-                            "external_id": f"{repo}#pr-{num}",
+                            "external_id": external_id,
                             "channel_name": f"{repo} (PR)",
                             "url": raw.get("html_url", ""),
                             "author_handle": author,

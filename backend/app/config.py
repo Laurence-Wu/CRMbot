@@ -73,6 +73,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "deepseek_api_key": get_env_deepseek_key(),
     "deepseek_base_url": get_env_llm_base_url(),
     "deepseek_model": get_env_llm_model(),
+    "llm_fast_model": os.environ.get("CRMBOT_LLM_FAST_MODEL", "").strip(),
+    "llm_capable_model": os.environ.get("CRMBOT_LLM_CAPABLE_MODEL", "").strip(),
     "beeper_base_url": os.environ.get("BEEPER_BASE_URL", "http://localhost:23373").rstrip("/"),
     "beeper_access_token": os.environ.get("BEEPER_ACCESS_TOKEN", "").strip(),
     "beeper_demo_chat_id": os.environ.get("BEEPER_DEMO_CHAT_ID", "").strip(),

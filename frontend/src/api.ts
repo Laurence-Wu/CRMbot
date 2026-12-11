@@ -1,11 +1,14 @@
 import type {
   BriefingData,
+  CommandCompletion,
   CommandHistoryItem,
   DiscoveryResponse,
   DraftItem,
   MemorySnapshot,
   MonitoredSource,
   ProjectGroup,
+  ProjectPlatformAccess,
+  ReplyContext,
   SettingsData,
   SystemStatus,
   Topic,
@@ -31,6 +34,16 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStatus: () => req<SystemStatus>('/api/status'),
+  runAgentCommand: (message: string, projectSlug?: string) => req<{ ok: boolean; project_slug: string; reply: string }>('/api/agent/command', {
+    method: 'POST',
+    body: JSON.stringify({ message, project_slug: projectSlug }),
+  }),
+  getAgentCompletions: (prefix: string, projectSlug?: string, catalog = false, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ prefix });
+    if (projectSlug) params.set('project_slug', projectSlug);
+    if (catalog) params.set('catalog', 'true');
+    return req<{ items: CommandCompletion[] }>(`/api/agent/completions?${params}`, { signal });
+  },
   getSettings: () => req<SettingsData>('/api/settings'),
   updateSettings: (payload: Partial<Record<string, string>>) =>
     req<{ ok: boolean; updated_keys: string[] }>('/api/settings', {
@@ -82,6 +95,13 @@ export const api = {
     }),
   listProjectGroups: () =>
     req<{ active_group: ProjectGroup; groups: ProjectGroup[] }>('/api/groups'),
+  getProject: (slug: string, signal?: AbortSignal) =>
+    req<{ platform_access: ProjectPlatformAccess[] }>(`/api/projects/${encodeURIComponent(slug)}`, { signal }),
+  getReplyContext: (slug: string, view: string, signal?: AbortSignal, compact = false) => {
+    const params = new URLSearchParams({ view });
+    if (compact) params.set('compact', 'true');
+    return req<ReplyContext>(`/api/projects/${encodeURIComponent(slug)}/reply-context?${params}`, { signal });
+  },
   createProjectGroup: (payload: {
     slug: string;
     name: string;
@@ -119,8 +139,10 @@ export const api = {
       body: JSON.stringify({ chat_id, draft_text }),
     }),
 
-  listSources: () => req<MonitoredSource[]>('/api/sources'),
+  listSources: (projectSlug: string, signal?: AbortSignal) =>
+    req<MonitoredSource[]>(`/api/sources?project_slug=${encodeURIComponent(projectSlug)}`, { signal }),
   addSource: (payload: {
+    project_slug: string;
     source_type: string;
     identifier: string;
     display_name: string;
@@ -132,19 +154,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteSource: (id: number) =>
-    req<{ ok: boolean }>(`/api/sources/${id}`, { method: 'DELETE' }),
-  discover: (q = 'hypit') =>
-    req<DiscoveryResponse>(`/api/discovery?q=${encodeURIComponent(q)}`),
+  deleteSource: (id: number, projectSlug: string) =>
+    req<{ ok: boolean }>(`/api/sources/${id}?project_slug=${encodeURIComponent(projectSlug)}`, { method: 'DELETE' }),
+  discover: (query: string, projectSlug: string, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ q: query, project_slug: projectSlug });
+    return req<DiscoveryResponse>(`/api/discovery?${params}`, { signal });
+  },
 
   loadSandbox: () =>
     req<{ ok: boolean; inserted: number; total_sandbox_items: number; by_pool: Record<string, number> }>(
       '/api/sandbox/load',
       { method: 'POST' }
     ),
-  runSync: () =>
+  runSync: (projectSlug?: string) =>
     req<{ synced_sources: Array<{ source_type: string; identifier: string; fetched: number; inserted: number }>; inserted: number; errors: string[] }>(
-      '/api/sync',
+      projectSlug ? `/api/sync?project_slug=${encodeURIComponent(projectSlug)}` : '/api/sync',
       { method: 'POST' }
     ),
 
@@ -224,10 +248,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getCommandHistory: () => req<CommandHistoryItem[]>('/api/command/history'),
-  sendCommand: (message: string) =>
+  getCommandHistory: (projectSlug?: string) => req<CommandHistoryItem[]>(
+    projectSlug ? `/api/command/history?${new URLSearchParams({ project_slug: projectSlug })}` : '/api/command/history'
+  ),
+  sendCommand: (message: string, projectSlug?: string) =>
     req<{ intent: string; reply: string; payload: Record<string, any> }>('/api/command', {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, project_slug: projectSlug }),
     }),
 };

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import html
 import json
 import re
+from collections.abc import Awaitable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from sqlite3 import Connection
+from typing import Any, Protocol
 
-from .connectors.beeper import BeeperConnector
+from .connectors.beeper import BeeperConnector, _is_matrix_native, classify_beeper_channel, is_wechat_account
 from .connectors.discord_conn import DiscordConnector
 from .connectors.github_conn import GitHubConnector
 from .connectors.reddit_conn import RedditConnector
@@ -13,8 +17,30 @@ from .connectors.x_conn import XPublicConnector
 from .db import Database, utcnow_iso
 from .llm import DeepSeekClient
 from .memory import MemoryService
+from .product_feedback import EvidenceKind, evidence_kind_for_source, feedback_condition, register_product_feedback
+from .projects import infer_link, platform_for_source, source_types_for_platform
+from .reply_cards import project_reply_profile
 from .sandbox import SANDBOX_MESSAGES, SANDBOX_USERS
 from .sanitizer import sanitize_for_llm
+from .source_links import format_source_link, signal_source_url
+
+_TOPIC_HAS_SIGNAL = """EXISTS (
+    SELECT 1 FROM raw_messages AS signal
+    WHERE signal.project_slug = t.project_slug AND signal.topic_id = t.id AND signal.triage_pool = 'signal'
+)"""
+_TOPIC_BATCH_SIZE = 500
+_BOT_MARKER = "\u200b"
+_PROJECT_FEED_TYPE = "project_feed"
+_GITHUB_FEED_TYPE = "github_feed"
+_PLATFORM_LABELS = {"github": "GitHub", "discord": "Discord", "x": "X", "reddit": "Reddit", "slack": "Slack",
+                    "telegram": "Telegram", "matrix": "Matrix", "webhook": "Webhook"}
+_ENABLED = {"true", "1", "yes", "on"}
+
+
+class ProjectMessageDelivery(Protocol):
+    def __call__(
+        self, slug: str, chat_id: str, markdown: str, refresh_view: str | None = None,
+    ) -> Awaitable[dict[str, Any]]: ...
 
 MODULE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "runtime-worker": ("windows", "worker", "encodedcommand", ".ps1", "render", "runtime", "crash", "slow", "渲染"),
@@ -87,6 +113,8 @@ class SignalEngine:
         self.reddit = reddit
         self.x_public = x_public or XPublicConnector(database)
         self.discord = discord or DiscordConnector(database)
+        self.send_project_message: ProjectMessageDelivery | None = None
+        self._beeper_delivery_lock = asyncio.Lock()
 
     def _detect_module(self, text: str, metadata: dict[str, Any]) -> str:
         if metadata.get("module"):
@@ -106,10 +134,10 @@ class SignalEngine:
         project_slug: str = "hypit",
     ) -> dict[str, Any]:
         """Objective 3-pool triage: noise | support_faq | signal. Uses agent_01/LLM if configured, else deterministic rules."""
-        active_rules = self.memory.list_rules(include_history=False)
+        active_rules = self.memory.list_rules(include_history=False, project_slug=project_slug)
         combined = f"{title} {content}".strip()
         low = combined.lower()
-        similar_cases = self.memory.find_similar_cases(combined, limit=2)
+        similar_cases = self.memory.find_similar_cases(combined, limit=2, project_slug=project_slug)
         group = self.db.get_project_group(project_slug) or self.db.get_active_project_group()
         project_label = group.get("name") or project_slug
         project_desc = group.get("description") or project_label
@@ -177,7 +205,8 @@ class SignalEngine:
             "NEVER give a subjective score or quality rating. "
             "Classify strictly into one of 3 pools: 'noise', 'support_faq', or 'signal'. "
             "Also flag is_borderline=true if it sits on a gray boundary worth a 3-second founder spot check. "
-            "Return JSON: {\"pool\": \"noise|support_faq|signal\", \"reason\": \"brief Chinese objective reason\", \"is_borderline\": bool, \"hit_non_goal\": bool}."
+            "Write reason as one short, factual sentence in plain Chinese. Use a concrete fact from the input. "
+            "Return JSON: {\"pool\": \"noise|support_faq|signal\", \"reason\": \"Chinese sentence\", \"is_borderline\": bool, \"hit_non_goal\": bool}."
         )
         user_prompt = (
             f"Project: {project_label}\n"
@@ -185,12 +214,12 @@ class SignalEngine:
             f"Similar Episodic Precedents:\n{cases_summary or 'None'}\n\n"
             f"Source: {source_type}\nTitle: {title}\nContent: {content[:1200]}"
         )
-        llm_res = await self.llm.chat_json(sys_prompt, user_prompt, max_tokens=220)
+        llm_res = await self.llm.chat_json(sys_prompt, user_prompt, max_tokens=220, prose_fields=("reason",))
         if llm_res and llm_res.get("pool") in ("noise", "support_faq", "signal"):
             provider = self.llm.get_provider_name()
             return {
                 "pool": llm_res["pool"],
-                "reason": str(llm_res.get("reason") or f"{provider} 客观分流"),
+                "reason": str(llm_res.get("reason") or "模型未提供分类理由。"),
                 "method": provider,
                 "is_borderline": bool(llm_res.get("is_borderline", metadata.get("borderline", False))),
                 "hit_non_goal": bool(llm_res.get("hit_non_goal", False)),
@@ -292,11 +321,11 @@ class SignalEngine:
                 """
                 SELECT rm.*, cu.display_name AS cu_name, cu.role_badges_json, cu.is_priority_watch, cu.aliases_json
                 FROM raw_messages rm
-                LEFT JOIN canonical_users cu ON rm.canonical_user_id = cu.id
-                WHERE rm.topic_id = ? AND rm.triage_pool = 'signal'
+                LEFT JOIN canonical_users cu ON rm.canonical_user_id = cu.id AND rm.project_slug = cu.project_slug
+                WHERE rm.topic_id = ? AND rm.project_slug = ? AND rm.triage_pool = 'signal'
                 ORDER BY rm.created_at DESC
                 """,
-                (topic_id,),
+                (topic_id, topic["project_slug"]),
             ).fetchall()
             if not msgs:
                 return None
@@ -467,11 +496,20 @@ class SignalEngine:
         return mapping.get(source_type, source_type)
 
     async def ingest_message(
-        self, item: dict[str, Any], is_sandbox: bool = False, project_slug: str = "hypit"
+        self, item: dict[str, Any], is_sandbox: bool = False, project_slug: str | None = None
     ) -> dict[str, Any]:
-        slug = (item.get("project_slug") or project_slug or "hypit").strip().lower()
+        slug = (project_slug if project_slug is not None else item.get("project_slug") or "hypit").strip().lower()
         source_type = item["source_type"]
         external_id = item["external_id"]
+        identity = (slug, source_type, external_id)
+        existing_sql = "SELECT id, topic_id FROM raw_messages WHERE project_slug = ? AND source_type = ? AND external_id = ?"
+        with self.db.connect() as conn:
+            if not conn.execute("SELECT 1 FROM project_groups WHERE slug = ?", (slug,)).fetchone():
+                raise ValueError(f"未找到项目组: {slug}")
+            exists = conn.execute(existing_sql, identity).fetchone()
+            if exists:
+                return {"inserted": False, "id": int(exists["id"]), "topic_id": exists["topic_id"]}
+
         title = item.get("title", "")
         content = item.get("content", "")
         sanitized = sanitize_for_llm(content)
@@ -492,15 +530,8 @@ class SignalEngine:
             handle=item.get("author_handle", "unknown"),
             display_name=item.get("author_display") or item.get("author_handle", "unknown"),
             role_badges=role_badges,
+            project_slug=slug,
         )
-
-        with self.db.connect() as conn:
-            exists = conn.execute(
-                "SELECT id, topic_id FROM raw_messages WHERE source_type = ? AND external_id = ?",
-                (source_type, external_id),
-            ).fetchone()
-            if exists:
-                return {"inserted": False, "id": int(exists["id"]), "topic_id": exists["topic_id"]}
 
         triage = await self.triage_message(title, content, source_type, metadata, project_slug=slug)
         pool = triage["pool"]
@@ -512,6 +543,10 @@ class SignalEngine:
 
         topic_id: int | None = None
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            exists = conn.execute(existing_sql, identity).fetchone()
+            if exists:
+                return {"inserted": False, "id": int(exists["id"]), "topic_id": exists["topic_id"]}
             if pool == "signal":
                 topic_id = self._find_or_create_topic(
                     conn, title, content, module, created_at, project_slug=slug
@@ -558,22 +593,23 @@ class SignalEngine:
             self.recompute_topic_dimensions(topic_id)
         return {"inserted": True, "id": msg_id, "pool": pool, "topic_id": topic_id}
 
-    async def load_sandbox(self) -> dict[str, Any]:
+    async def load_sandbox(self, *, project_slug: str = "hypit") -> dict[str, Any]:
         """One-click import of high-fidelity hypit 4-channel sandbox dataset (Discord + X + GitHub PR + Reddit)."""
         now = utcnow_iso()
         with self.db.connect() as conn:
             for u in SANDBOX_USERS:
                 existing = conn.execute(
-                    "SELECT id FROM canonical_users WHERE display_name = ? AND invalidated_at IS NULL",
-                    (u["display_name"],),
+                    "SELECT id FROM canonical_users WHERE project_slug = ? AND display_name = ? AND invalidated_at IS NULL",
+                    (project_slug, u["display_name"]),
                 ).fetchone()
                 if not existing:
                     conn.execute(
                         """
-                        INSERT INTO canonical_users (display_name, aliases_json, role_badges_json, is_priority_watch, valid_from)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO canonical_users (project_slug, display_name, aliases_json, role_badges_json, is_priority_watch, valid_from)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
                         (
+                            project_slug,
                             u["display_name"],
                             json.dumps(u["aliases"], ensure_ascii=False),
                             json.dumps(u["role_badges"], ensure_ascii=False),
@@ -585,7 +621,7 @@ class SignalEngine:
         inserted = 0
         by_pool = {"signal": 0, "support_faq": 0, "noise": 0}
         for msg in SANDBOX_MESSAGES:
-            res = await self.ingest_message(msg, is_sandbox=True)
+            res = await self.ingest_message(msg, is_sandbox=True, project_slug=project_slug)
             if res["inserted"]:
                 inserted += 1
                 by_pool[res["pool"]] = by_pool.get(res["pool"], 0) + 1
@@ -602,7 +638,7 @@ class SignalEngine:
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for m in raw_msgs:
-            if m.get("isSender") or not m.get("text"):
+            if m.get("isSender") or m.get("isDeleted") or m.get("isPending") or not m.get("id") or not m.get("text"):
                 continue
             items.append(
                 {
@@ -638,23 +674,37 @@ class SignalEngine:
                 ).fetchall()
 
         all_groups = {g["slug"]: g for g in self.db.list_project_groups()}
+        explicit_beeper_chats: dict[tuple[str, str], set[str]] = {}
+        for source in sources:
+            identifier = (source["identifier"] or "").strip()
+            if source["source_type"] in {"beeper_discord", "beeper_x"} and identifier.startswith("!"):
+                slug = (source["project_slug"] or "hypit").strip().lower()
+                explicit_beeper_chats.setdefault((slug, source["source_type"]), set()).add(identifier)
         beeper_disc_cache: dict[str, dict[str, Any]] = {}
+        notifying = [
+            slug
+            for slug, group in all_groups.items()
+            if push_github_feed and group.get("demo_chat_id") and (target_slug is None or target_slug == slug)
+            and self.project_notifications_enabled(slug)
+        ]
+        for slug in notifying:
+            self._project_feed_start(slug)
 
         summary: dict[str, Any] = {
             "project_slug": target_slug or "all",
             "synced_sources": [],
             "inserted": 0,
+            "platforms": {},
             "errors": [],
         }
-        touched_projects: set[str] = set()
         now = utcnow_iso()
         for src in sources:
             pslug = (src["project_slug"] or "hypit").strip().lower()
-            touched_projects.add(pslug)
             group = all_groups.get(pslug) or self.db.get_active_project_group()
             group_keywords = [k.lower() for k in (group.get("keywords") or []) if k.strip()] or [pslug]
 
             stype = src["source_type"]
+            summary["platforms"].setdefault(platform_for_source(stype), {"fetched": 0, "inserted": 0})
             ident = (src["identifier"] or "").strip()
             src_meta = json.loads(src["metadata_json"] or "{}")
             updated_meta: dict[str, Any] | None = None
@@ -662,9 +712,9 @@ class SignalEngine:
             fetched: list[dict[str, Any]] = []
             try:
                 if stype == "github_repo":
-                    fetched = await self.github.fetch_repo_signals(ident, limit_prs=6, limit_issues=8)
+                    fetched = await self.github.fetch_repo_signals(ident, limit_prs=6, limit_issues=8, project_slug=pslug)
                 elif stype == "github_user":
-                    bundle = await self.github.fetch_user_all_repos_signals(ident, limit=25, enrich_prs=6)
+                    bundle = await self.github.fetch_user_all_repos_signals(ident, limit=25, enrich_prs=6, project_slug=pslug)
                     fetched = list(bundle.get("items") or [])
                     ov = bundle.get("overview") or {}
                     updated_meta = {
@@ -683,16 +733,20 @@ class SignalEngine:
                     )
                 elif stype == "x_handle":
                     bundle = await self.x_public.fetch_handle_bundle(ident, limit=15)
+                    if bundle.get("ok") is False:
+                        raise ValueError(bundle["error"])
                     fetched = list(bundle.get("posts") or [])
                     prof = bundle.get("profile") or {}
                     updated_meta = {**src_meta}
                     for pk in ("followers", "posts_count", "bio", "display_name"):
-                        if prof.get(pk):
+                        if prof.get(pk) not in (None, ""):
                             updated_meta[pk] = prof[pk]
                     updated_meta["via"] = bundle.get("via", "jina_public")
-                    source_note = f"@{ident} ({prof.get('followers') or '?'} followers · {len(fetched)} 条最新动态)"
+                    source_note = f"@{ident}"
                 elif stype == "discord_server":
                     bundle = await self.discord.fetch_server_bundle(ident, metadata=src_meta)
+                    if bundle.get("ok") is False:
+                        raise RuntimeError(bundle.get("note") or "暂时无法读取 Discord 频道。")
                     fetched = list(bundle.get("messages") or [])
                     updated_meta = {**src_meta, **(bundle.get("metadata") or {})}
                     updated_meta["sync_mode"] = bundle.get("mode", "metadata_and_beeper")
@@ -707,38 +761,50 @@ class SignalEngine:
                         q_key = group_keywords[0]
                         if q_key not in beeper_disc_cache:
                             beeper_disc_cache[q_key] = await self.beeper.discover_chats(query=q_key)
-                        chats = [
-                            c for c in (beeper_disc_cache[q_key].get("items") or []) if c.get("channel") == channel_type
-                        ]
-                        matched_chats = (
-                            chats
-                            if channel_type == "x"
-                            else [
-                                c
-                                for c in chats
-                                if any(
-                                    kw in f"{c.get('display_name', '')} {c.get('description', '')}".lower()
-                                    for kw in group_keywords
-                                )
-                            ]
-                        )
-                        for ch_item in matched_chats[:10]:
-                            cid = str(ch_item.get("identifier") or "")
-                            if not cid:
+                        discovery = beeper_disc_cache[q_key]
+                        if discovery.get("authenticated") is False:
+                            raise RuntimeError(discovery.get("message") or "Beeper 尚未连接。")
+                        bound = explicit_beeper_chats.get((pslug, stype), set())
+                        matched_chats = [
+                            c for c in (discovery.get("items") or [])
+                            if c.get("channel") == channel_type and c.get("identifier") and c["identifier"] not in bound
+                            and any(kw in f"{c.get('display_name', '')} {c.get('description', '')}".lower() for kw in group_keywords)
+                        ][:10]
+                        readable_channels = []
+                        for ch_item in matched_chats:
+                            cid = str(ch_item["identifier"])
+                            channel_name = ch_item.get("display_name") or src["display_name"]
+                            try:
+                                raw_msgs = await self.beeper.fetch_chat_messages(cid, limit=20, require_read=True)
+                            except RuntimeError as exc:
+                                summary["errors"].append({
+                                    "project_slug": pslug, "source_type": stype, "source": cid, "error": str(exc),
+                                })
                                 continue
-                            raw_msgs = await self.beeper.fetch_chat_messages(cid, limit=20)
+                            readable_channels.append({"id": cid, "name": channel_name})
                             fetched.extend(
                                 self._beeper_msgs_to_items(
                                     raw_msgs,
                                     channel_type=channel_type,
                                     chat_id=cid,
-                                    channel_name=ch_item.get("display_name") or src["display_name"],
+                                    channel_name=channel_name,
                                     now=now,
                                 )
                             )
-                        source_note = f"扫描 Beeper {channel_type.upper()} 会话 {len(matched_chats)}/{len(chats)} 个"
+                        updated_meta = {**src_meta, "readable_channels": readable_channels}
+                        if matched_chats:
+                            source_note = f"读取 {len(readable_channels)} 个新发现的 Beeper {channel_type.upper()} 会话"
+                        elif bound:
+                            source_note = f"没有新发现的会话。已单独绑定 {len(bound)} 个 Beeper {channel_type.upper()} 会话。"
+                        else:
+                            source_note = f"Beeper 中暂未找到匹配本项目的 {channel_type.upper()} 会话"
                     elif ident.startswith("!"):
-                        raw_msgs = await self.beeper.fetch_chat_messages(ident, limit=25)
+                        chat = await self.beeper.get_chat(ident)
+                        if not chat or classify_beeper_channel(chat) != channel_type:
+                            raise ValueError(f"Beeper 会话不属于 {channel_type}，无法读取")
+                        raw_msgs = await self.beeper.fetch_chat_messages(ident, limit=25, require_read=True)
+                        channel_name = chat.get("title") or src_meta.get("discord_channel_name") or src["display_name"]
+                        updated_meta = {**src_meta, "readable_channels": [{"id": ident, "name": channel_name}]}
                         fetched.extend(
                             self._beeper_msgs_to_items(
                                 raw_msgs,
@@ -749,32 +815,90 @@ class SignalEngine:
                             )
                         )
                     elif stype == "beeper_x":
-                        fetched = await self.x_public.fetch_handle_posts(ident, limit=12)
-                        source_note = f"已按公开 X 时间线回退拉取 @{ident}"
+                        bundle = await self.x_public.fetch_handle_bundle(ident, limit=12)
+                        if bundle.get("ok") is False:
+                            raise RuntimeError(bundle["error"])
+                        fetched = list(bundle.get("posts") or [])
+                        source_note = f"@{ident}"
                     else:
                         bundle = await self.discord.fetch_server_bundle(ident, metadata=src_meta)
+                        if bundle.get("ok") is False:
+                            raise RuntimeError(bundle.get("note") or "暂时无法读取 Discord 频道。")
                         fetched = list(bundle.get("messages") or [])
+                        updated_meta = {**src_meta, **(bundle.get("metadata") or {})}
+                        updated_meta["sync_mode"] = bundle.get("mode", "metadata_and_beeper")
                         source_note = bundle.get("note", "")
+
+                if stype == "x_handle" or (stype == "beeper_x" and ident.lower() != "auto" and not ident.startswith("!")):
+                    reply_result = await self.x_public.fetch_post_replies(ident, fetched, limit=20)
+                    replies = reply_result.get("replies") or []
+                    status = reply_result.get("status") or "unavailable"
+                    fetched = [*fetched, *replies]
+                    updated_meta = {
+                        **(updated_meta if updated_meta is not None else src_meta),
+                        "reply_fetch_status": status,
+                        "reply_fetch_count": len(replies),
+                    }
+                    replies_note = {
+                        "ok": f"已读取 {len(replies)} 条用户回复",
+                        "partial": f"已读取 {len(replies)} 条用户回复，部分回复暂不可读",
+                        "needs_credentials": "读取 X 用户回复需要授权",
+                        "no_posts": "暂无可查询回复的帖子",
+                    }.get(status, "暂时无法读取 X 用户回复")
+                    source_note += f" · {replies_note}"
+                elif stype in {"reddit_subreddit", "reddit_keyword"}:
+                    comment_result = await self.reddit.fetch_post_comments(fetched, limit=20)
+                    comments = comment_result["comments"]
+                    status = comment_result["status"]
+                    fetched = [*fetched, *comments]
+                    updated_meta = {
+                        **src_meta,
+                        "comment_fetch_status": status,
+                        "comment_fetch_count": len(comments),
+                    }
+                    source_note = {
+                        "ok": f"已读取 {len(comments)} 条 Reddit 评论",
+                        "partial": f"已读取 {len(comments)} 条 Reddit 评论，读取范围有限",
+                        "needs_credentials": "读取 Reddit 评论需要授权",
+                        "no_posts": "暂无可读取评论的 Reddit 帖子",
+                    }.get(status, "暂时无法读取 Reddit 评论")
             except Exception as exc:
                 summary["errors"].append(
                     {"project_slug": pslug, "source_type": stype, "source": ident, "error": str(exc)}
                 )
+                if src["last_read_ok"] != 0:
+                    with self.db.connect() as conn:
+                        conn.execute(
+                            "UPDATE monitored_sources SET last_read_ok = 0 WHERE id = ?",
+                            (src["id"],),
+                        )
                 continue
+
+            channel_source = updated_meta is not None and (
+                stype in ("discord_server", "beeper_discord")
+                or (stype == "beeper_x" and (ident.lower() == "auto" or ident.startswith("!")))
+            )
+            read_ok = not channel_source or bool(updated_meta.get("readable_channels"))
 
             src_inserted = 0
             for item in fetched:
+                platform = platform_for_source(item["source_type"])
+                counts = summary["platforms"].setdefault(platform, {"fetched": 0, "inserted": 0})
+                counts["fetched"] += 1
                 res = await self.ingest_message(item, is_sandbox=False, project_slug=pslug)
                 if res["inserted"]:
                     src_inserted += 1
                     summary["inserted"] += 1
+                    counts["inserted"] += 1
             with self.db.connect() as conn:
                 if updated_meta is not None:
                     conn.execute(
-                        "UPDATE monitored_sources SET last_synced_at = ?, metadata_json = ? WHERE id = ?",
-                        (now, json.dumps(updated_meta, ensure_ascii=False), src["id"]),
+                        "UPDATE monitored_sources SET last_synced_at = ?, last_read_ok = ?, metadata_json = ? WHERE id = ?",
+                        (now, read_ok, json.dumps(updated_meta, ensure_ascii=False), src["id"]),
                     )
                 else:
-                    conn.execute("UPDATE monitored_sources SET last_synced_at = ? WHERE id = ?", (now, src["id"]))
+                    conn.execute("UPDATE monitored_sources SET last_synced_at = ?, last_read_ok = ? WHERE id = ?",
+                                 (now, read_ok, src["id"]))
             entry: dict[str, Any] = {
                 "project_slug": pslug,
                 "source_type": stype,
@@ -786,30 +910,274 @@ class SignalEngine:
                 entry["note"] = source_note
             summary["synced_sources"].append(entry)
 
-        global_auto = self.db.get_setting("beeper_github_auto_push", "false").strip().lower() in ("true", "1", "yes")
-        if push_github_feed:
-            if target_slug:
-                proj_notify = self.db.get_setting(f"beeper_notify_{target_slug}", "").strip().lower()
-                should_push = (proj_notify in ("true", "1", "yes", "on")) if proj_notify else global_auto
-                if should_push:
-                    gh_feed_res = await self.push_github_signals_to_beeper(limit=10, project_slug=target_slug)
-                    summary["beeper_github_feed"] = gh_feed_res
-            else:
-                per_project_push: dict[str, Any] = {}
-                for pslug in sorted(touched_projects):
-                    proj_notify = self.db.get_setting(f"beeper_notify_{pslug}", "").strip().lower()
-                    should_push = (proj_notify in ("true", "1", "yes", "on")) if proj_notify else global_auto
-                    g = all_groups.get(pslug)
-                    if should_push and g and g.get("github_feed_chat_id"):
-                        per_project_push[pslug] = await self.push_github_signals_to_beeper(
-                            limit=8, project_slug=pslug
-                        )
-                if per_project_push:
-                    summary["beeper_github_feeds"] = per_project_push
-                active_slug = self.db.get_active_project_group().get("slug", "hypit")
-                if active_slug in per_project_push:
-                    summary["beeper_github_feed"] = per_project_push[active_slug]
+        per_project_push = {
+            slug: await self._push_project_updates_to_beeper(slug, self._project_feed_start(slug))
+            for slug in notifying if self.project_notifications_enabled(slug)
+        }
+        if per_project_push:
+            if target_slug is None:
+                summary["beeper_project_feeds"] = per_project_push
+                summary["beeper_github_feeds"] = per_project_push
+            active_slug = target_slug or self.db.get_active_project_group().get("slug", "hypit")
+            if active_slug in per_project_push:
+                summary["beeper_project_feed"] = per_project_push[active_slug]
+                summary["beeper_github_feed"] = per_project_push[active_slug]
         return summary
+
+    def project_notifications_enabled(self, project_slug: str) -> bool:
+        slug = project_slug.strip().lower()
+        mode = self.db.get_setting(f"beeper_notify_{slug}", "").strip().lower()
+        if not mode:
+            mode = self.db.get_setting("beeper_github_auto_push", "false").strip().lower()
+        return mode in _ENABLED
+
+    def set_project_notifications_enabled(self, project_slug: str, *, enabled: bool) -> None:
+        slug = project_slug.strip().lower()
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            key = f"beeper_project_feed_start_{slug}"
+            previous = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            updates = {f"beeper_notify_{slug}": "true" if enabled else "false"}
+            if not enabled:
+                updates[key] = ""
+            elif not previous or not previous["value"].isdigit():
+                updates[key] = str(conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM raw_messages WHERE project_slug = ?", (slug,),
+                ).fetchone()[0])
+            self.db._write_settings(conn, updates)
+
+    def _project_feed_start(self, slug: str) -> int:
+        key = f"beeper_project_feed_start_{slug}"
+        initial = self.db.get_setting(key, "")
+        if initial.isdigit():
+            return int(initial)
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            if row and row["value"].isdigit():
+                return int(row["value"])
+            after_id = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM raw_messages WHERE project_slug = ?", (slug,),
+            ).fetchone()[0]
+            self.db._write_settings(conn, {key: str(after_id)})
+            return after_id
+
+    @staticmethod
+    def _present_project_signal(row: dict[str, Any], *, feedback_only: bool = False) -> dict[str, Any]:
+        source = row["source_type"]
+        platform = platform_for_source(source)
+        url = signal_source_url(row)
+        chat_id = row["chat_id"] or ""
+        native_prefix = f"beeper_{chat_id}_"
+        native_message = chat_id and source in {"discord", "x"} and row["external_id"].startswith(native_prefix)
+        title = html.unescape(re.sub(r"<[^>]*>", " ", row["title"] or ""))
+        title = " ".join(sanitize_for_llm(title).split())[:160] or "未命名信号"
+        author = " ".join(sanitize_for_llm(row["author_display"]).split())[:60]
+        result = {
+            "id": row["id"], "platform": platform, "source_type": source,
+            "title": title, "created_at": row["created_at"], "url": url,
+            "can_open": bool(url or (native_message and len(row["external_id"]) > len(native_prefix))),
+            "subtitle": " · ".join(filter(None, (author, row["created_at"][:10]))),
+            "state": row.get("topic_status") or row["triage_pool"],
+        }
+        if feedback_only:
+            result["evidence_kind"] = evidence_kind_for_source(source)
+            try:
+                metadata = json.loads(row.get("metadata_json") or "{}")
+                raw_parent = metadata.get("parent_url") if isinstance(metadata, dict) else None
+                parent = infer_link(raw_parent) if isinstance(raw_parent, str) else None
+            except ValueError:
+                parent = None
+            if parent and parent.platform == platform:
+                result["parent_url"] = parent.url
+        return result
+
+    def list_project_signals(
+        self, project_slug: str, *, platform: str | None = None, limit: int = 20,
+        balanced: bool = False, include_faq: bool = False, feedback_only: bool = False,
+        evidence_kind: EvidenceKind | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent real activity, optionally giving each platform a turn before showing more."""
+        params: list[Any] = [project_slug.strip().lower()]
+        filter_sql = ""
+        platform = (platform or "").strip().lower()
+        if platform and platform != "all":
+            source_types = source_types_for_platform(platform)
+            placeholders = ",".join("?" for _ in source_types)
+            filter_sql = f"AND rm.source_type IN ({placeholders})"
+            params.extend(source_types)
+            balanced = False
+        pools = "rm.triage_pool IN ('signal', 'support_faq')" if include_faq else "rm.triage_pool = 'signal'"
+        feedback_only = feedback_only or evidence_kind is not None
+        feedback_filter = f"AND ({feedback_condition('rm', evidence_kind)})" if feedback_only else ""
+        metadata_column = ", rm.metadata_json" if feedback_only else ""
+        rank_column = ""
+        rank_order = ""
+        if balanced:
+            rank_column = """, ROW_NUMBER() OVER (
+                PARTITION BY project_platform(rm.source_type)
+                ORDER BY rm.created_at DESC, rm.id DESC
+            ) AS platform_rank"""
+            rank_order = "platform_rank, "
+        params.append(max(0, min(limit, 50)))
+        with self.db.connect() as conn:
+            if feedback_only:
+                register_product_feedback(conn)
+            if balanced:
+                conn.create_function("project_platform", 1, platform_for_source, deterministic=True)
+            rows = conn.execute(
+                f"""SELECT rm.id, rm.project_slug, rm.source_type, rm.external_id, rm.url, rm.chat_id, rm.author_display,
+                           rm.title, rm.created_at, rm.triage_pool, t.status AS topic_status {metadata_column} {rank_column}
+                    FROM raw_messages rm
+                    LEFT JOIN topics t ON t.id = rm.topic_id AND t.project_slug = rm.project_slug
+                    WHERE rm.project_slug = ? AND rm.is_sandbox = 0 AND {pools}
+                    {filter_sql} {feedback_filter}
+                    ORDER BY {rank_order}rm.created_at DESC, rm.id DESC LIMIT ?""",
+                params,
+            ).fetchall()
+        return [self._present_project_signal(dict(row), feedback_only=feedback_only) for row in rows]
+
+    def list_product_feedback(
+        self, project_slug: str, *, platform: str | None = None, report_limit: int = 5, comment_limit: int = 3,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return tracked reports and separate community context for this project."""
+        platform = (platform or "").strip().lower() or "all"
+        reports = self.list_project_signals(
+            project_slug, platform=platform, limit=report_limit, include_faq=True, evidence_kind="report",
+        ) if report_limit > 0 and platform in {"all", "github"} else []
+        comments = self.list_project_signals(
+            project_slug, platform=platform, limit=comment_limit, balanced=True, include_faq=True, evidence_kind="comment",
+        ) if comment_limit > 0 else []
+        return {"reports": reports, "comments": comments}
+
+    def feedback_platform_counts(self, project_slug: str, *, evidence_kind: EvidenceKind | None = None) -> dict[str, int]:
+        """Count recorded product reports by platform."""
+        counts: dict[str, int] = {}
+        with self.db.connect() as conn:
+            register_product_feedback(conn)
+            rows = conn.execute(
+                f"""SELECT rm.source_type, COUNT(*) AS reports
+                    FROM raw_messages rm
+                    WHERE rm.project_slug = ? AND rm.is_sandbox = 0
+                      AND rm.triage_pool IN ('signal', 'support_faq') AND ({feedback_condition('rm', evidence_kind)})
+                    GROUP BY rm.source_type""",
+                (project_slug.strip().lower(),),
+            )
+            for source_type, count in rows:
+                platform = platform_for_source(source_type)
+                counts[platform] = counts.get(platform, 0) + count
+        return counts
+
+    def topic_source_rows(
+        self, slug: str, topic_ids: list[int], *, limit_per_topic: int = 4, feedback_only: bool = False,
+        evidence_kind: EvidenceKind | None = None,
+    ) -> dict[int, list[dict[str, Any]]]:
+        if not topic_ids or limit_per_topic <= 0:
+            return {}
+        results: dict[int, list[dict[str, Any]]] = {}
+        feedback_only = feedback_only or evidence_kind is not None
+        feedback_filter = f"AND ({feedback_condition('rm', evidence_kind)})" if feedback_only else ""
+        with self.db.connect() as conn:
+            if feedback_only:
+                register_product_feedback(conn)
+            for start in range(0, len(topic_ids), _TOPIC_BATCH_SIZE):
+                ids = topic_ids[start:start + _TOPIC_BATCH_SIZE]
+                slots = ",".join("?" for _ in ids)
+                rows = conn.execute(
+                    f"""WITH candidates AS (
+                        SELECT id, project_slug, topic_id, source_type, title, channel_name, url, chat_id,
+                               external_id, metadata_json, is_sandbox, created_at,
+                               ROW_NUMBER() OVER (PARTITION BY topic_id, source_type ORDER BY created_at DESC, id DESC) AS platform_rank
+                        FROM raw_messages rm
+                        WHERE project_slug = ? AND topic_id IN ({slots}) AND is_sandbox = 0
+                          AND triage_pool IN ('signal', 'support_faq') {feedback_filter}
+                        ) SELECT * FROM candidates WHERE platform_rank <= ?
+                        ORDER BY platform_rank, (source_type != 'github_pr'), created_at DESC, id DESC""",
+                    (slug, *ids, limit_per_topic),
+                )
+                for row in rows:
+                    items = results.setdefault(row["topic_id"], [])
+                    if len(items) < limit_per_topic and signal_source_url(row):
+                        items.append(dict(row))
+        return results
+
+    @staticmethod
+    def _feed_item_key(row: dict[str, Any]) -> str:
+        return f"{row['source_type']}:{row['external_id']}"
+
+    async def _send_project_update(self, slug: str, chat_id: str, text: str, refresh_view: str | None = None) -> dict[str, Any]:
+        try:
+            room = await self.beeper.get_chat(chat_id)
+            if not room or not _is_matrix_native(room) or is_wechat_account(room) or classify_beeper_channel(room):
+                return {"ok": False, "message": "未能验证项目的 Beeper 会话。"}
+            if self.send_project_message is not None:
+                if refresh_view is not None:
+                    return await self.send_project_message(slug, chat_id, _BOT_MARKER + text, refresh_view)
+                return await self.send_project_message(slug, chat_id, _BOT_MARKER + text)
+            return await self.beeper.send_message(chat_id, _BOT_MARKER + text)
+        except Exception:
+            return {"ok": False, "message": "Beeper 暂时无法接收项目更新。"}
+
+    def _record_feed_deliveries(
+        self, chat_id: str, feed_type: str, rows: list[dict[str, Any]], message_id: str,
+    ) -> None:
+        delivered_at = utcnow_iso()
+        with self.db.connect() as conn:
+            conn.executemany(
+                """INSERT INTO beeper_feed_deliveries (chat_id, feed_type, item_key, beeper_message_id, delivered_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(chat_id, feed_type, item_key) DO UPDATE SET
+                        beeper_message_id = excluded.beeper_message_id, delivered_at = excluded.delivered_at""",
+                [(chat_id, feed_type, self._feed_item_key(row), message_id, delivered_at) for row in rows],
+            )
+
+    async def _push_project_updates_to_beeper(self, slug: str, after_id: int) -> dict[str, Any]:
+        async with self._beeper_delivery_lock:
+            group = self.db.get_project_group(slug) or {}
+            chat_id = (group.get("demo_chat_id") or "").strip()
+            if not chat_id:
+                return {"ok": False, "pushed": 0, "skipped": 0, "message": "项目会话待连接。"}
+            legacy_id = (group.get("github_feed_chat_id") or "").strip()
+            with self.db.connect() as conn:
+                register_product_feedback(conn)
+                rows = [dict(row) for row in conn.execute(
+                    f"""SELECT rm.id, rm.project_slug, rm.source_type, rm.external_id, rm.url, rm.chat_id, rm.author_display,
+                               rm.title, rm.created_at, rm.triage_pool
+                        FROM raw_messages rm
+                        WHERE rm.project_slug = ? AND rm.id > ? AND rm.is_sandbox = 0
+                        AND rm.triage_pool IN ('signal', 'support_faq') AND ({feedback_condition('rm')})
+                        AND NOT EXISTS (
+                            SELECT 1 FROM beeper_feed_deliveries d
+                            WHERE d.chat_id IN (?, ?) AND d.feed_type IN (?, ?)
+                            AND d.item_key = rm.source_type || ':' || rm.external_id
+                        )
+                        ORDER BY (rm.source_type = 'github_issue') DESC, rm.id LIMIT 8""",
+                    (slug, after_id, chat_id, legacy_id, _PROJECT_FEED_TYPE, _GITHUB_FEED_TYPE),
+                )]
+            result = {"ok": True, "chat_id": chat_id, "pushed": 0, "skipped": 0, "errors": []}
+            if not rows:
+                return result
+            sections: dict[EvidenceKind, dict[str, list[str]]] = {"report": {}, "comment": {}}
+            for row in rows:
+                item = self._present_project_signal(row)
+                title = re.sub(r"([\\`*_{}\[\]<>|])", r"\\\1", item["title"])
+                label = _PLATFORM_LABELS.get(item["platform"], item["platform"].title())
+                link = format_source_link(item)
+                source = f" · {link}" if link else ""
+                section = sections[evidence_kind_for_source(row["source_type"])]
+                section.setdefault(label, []).append(f"- {title} · `#{item['id']}`{source}")
+            lines = ["**产品问题与反馈**"]
+            for kind, heading in (("report", "产品报告"), ("comment", "社区评论")):
+                if sections[kind]:
+                    lines.extend(("", f"**{heading}**"))
+                    for label, entries in sections[kind].items():
+                        lines.extend(("", f"**{label}**", *entries))
+            lines.extend(("", "用「活动」查看原文。"))
+            sent = await self._send_project_update(slug, chat_id, "\n".join(lines))
+            if not sent.get("ok"):
+                return {**result, "ok": False, "errors": [sent.get("message", "Beeper 推送失败。")]}
+            self._record_feed_deliveries(chat_id, _PROJECT_FEED_TYPE, rows, str(sent.get("message_id") or ""))
+            return {**result, "pushed": len(rows), "message": f"已汇总 {len(rows)} 条产品反馈。"}
 
     def _format_github_beeper_message(self, row: dict[str, Any]) -> str:
         meta = json.loads(row.get("metadata_json") or "{}")
@@ -848,9 +1216,9 @@ class SignalEngine:
         reason = (row.get("triage_reason") or "").strip()
         if reason:
             lines.append(f"- **客观初筛摘要**：{reason}")
-        url = (row.get("url") or "").strip()
-        if url:
-            lines.append(f"- **直达链接**：{url}")
+        link = format_source_link(row, "查看 PR" if is_pr else "查看 Issue")
+        if link:
+            lines.append(f"- **直达链接**：{link}")
         return "\n".join(lines)
 
     async def push_github_signals_to_beeper(
@@ -861,87 +1229,48 @@ class SignalEngine:
         include_sandbox: bool = False,
         project_slug: str | None = None,
     ) -> dict[str, Any]:
-        """Push filtered GitHub Issues & PRs into the project's dedicated Beeper GitHub Live Feed room (deduplicated)."""
-        group = (
-            self.db.get_project_group(project_slug)
-            if project_slug
-            else self.db.get_active_project_group()
-        ) or self.db.get_active_project_group()
-        slug = (project_slug or group.get("slug") or "hypit").strip().lower()
-        chat_id = (group.get("github_feed_chat_id") or "").strip()
-        if not chat_id and not project_slug:
-            chat_id = self.db.get_setting("beeper_github_feed_chat_id", "").strip()
-        if not chat_id:
-            return {
-                "ok": False,
-                "project_slug": slug,
-                "pushed": 0,
-                "skipped": 0,
-                "message": f"项目 `{slug}` 尚未配置 Beeper GitHub 实时推送独立会话",
-            }
+        """Deliver GitHub cards requested explicitly inside the project's Beeper room."""
+        async with self._beeper_delivery_lock:
+            group = (
+                self.db.get_project_group(project_slug) if project_slug else self.db.get_active_project_group()
+            ) or {}
+            slug = (project_slug or group.get("slug") or "hypit").strip().lower()
+            chat_id = (group.get("demo_chat_id") or "").strip()
+            if not chat_id and not project_slug:
+                chat_id = self.db.get_setting("beeper_demo_chat_id", "").strip()
+            if not chat_id:
+                return {"ok": False, "project_slug": slug, "pushed": 0, "skipped": 0,
+                        "message": f"项目 `{slug}` 尚未配置 Beeper 会话。"}
 
-        where_sandbox = "" if include_sandbox else "AND rm.is_sandbox = 0"
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT rm.*, t.title AS topic_title, t.module AS topic_module
-                FROM raw_messages rm
-                LEFT JOIN topics t ON rm.topic_id = t.id
-                WHERE rm.project_slug = ? AND rm.source_type IN ('github_pr', 'github_issue') {where_sandbox}
-                ORDER BY rm.created_at DESC
-                LIMIT ?
-                """,
-                (slug, limit),
-            ).fetchall()
-
-        if not rows and not include_sandbox:
+            legacy_id = (group.get("github_feed_chat_id") or "").strip()
             with self.db.connect() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT rm.*, t.title AS topic_title, t.module AS topic_module
-                    FROM raw_messages rm
-                    LEFT JOIN topics t ON rm.topic_id = t.id
-                    WHERE rm.project_slug = ? AND rm.source_type IN ('github_pr', 'github_issue')
-                    ORDER BY rm.created_at DESC
-                    LIMIT ?
-                    """,
-                    (slug, limit),
-                ).fetchall()
-
-        pushed = 0
-        skipped = 0
-        errors: list[str] = []
-        for r in reversed(rows):
-            row = dict(r)
-            item_key = f"{row['source_type']}:{row['external_id']}"
-            if not force:
-                with self.db.connect() as conn:
-                    already = conn.execute(
-                        "SELECT id FROM beeper_feed_deliveries WHERE chat_id = ? AND feed_type = 'github_feed' AND item_key = ?",
-                        (chat_id, item_key),
-                    ).fetchone()
-                if already:
+                rows = [dict(row) for row in conn.execute(
+                    """SELECT rm.*, t.title AS topic_title, t.module AS topic_module,
+                           EXISTS (
+                               SELECT 1 FROM beeper_feed_deliveries d
+                               WHERE d.chat_id IN (?, ?) AND d.feed_type IN (?, ?)
+                               AND d.item_key = rm.source_type || ':' || rm.external_id
+                           ) AS delivered
+                        FROM raw_messages rm
+                        LEFT JOIN topics t ON rm.topic_id = t.id AND rm.project_slug = t.project_slug
+                        WHERE rm.project_slug = ? AND rm.source_type IN ('github_pr', 'github_issue')
+                        AND (? OR rm.is_sandbox = 0)
+                        ORDER BY rm.created_at DESC, rm.id DESC LIMIT ?""",
+                    (chat_id, legacy_id, _PROJECT_FEED_TYPE, _GITHUB_FEED_TYPE, slug,
+                     include_sandbox, max(0, min(50, limit))),
+                )]
+            pushed = skipped = 0
+            errors: list[str] = []
+            for row in reversed(rows):
+                if row["delivered"] and not force:
                     skipped += 1
                     continue
-
-            text = self._format_github_beeper_message(row)
-            res = await self.beeper.send_message(chat_id, text)
-            if res.get("ok"):
-                pushed += 1
-                now = utcnow_iso()
-                with self.db.connect() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO beeper_feed_deliveries (chat_id, feed_type, item_key, beeper_message_id, delivered_at)
-                        VALUES (?, 'github_feed', ?, ?, ?)
-                        ON CONFLICT(chat_id, feed_type, item_key) DO UPDATE SET
-                            beeper_message_id = excluded.beeper_message_id,
-                            delivered_at = excluded.delivered_at
-                        """,
-                        (chat_id, item_key, str(res.get("message_id", "")), now),
-                    )
-            else:
-                errors.append(res.get("message", "发送失败"))
+                res = await self._send_project_update(slug, chat_id, self._format_github_beeper_message(row))
+                if res.get("ok"):
+                    pushed += 1
+                    self._record_feed_deliveries(chat_id, _GITHUB_FEED_TYPE, [row], str(res.get("message_id") or ""))
+                else:
+                    errors.append(res.get("message", "发送失败"))
 
         return {
             "ok": len(errors) == 0,
@@ -958,7 +1287,7 @@ class SignalEngine:
             self.db.get_project_group(project_slug)
             if project_slug
             else self.db.get_active_project_group()
-        ) or self.db.get_active_project_group()
+        ) or {}
         slug = (project_slug or group.get("slug") or "hypit").strip().lower()
         group_name = group.get("name") or slug
         chat_id = (group.get("demo_chat_id") or "").strip()
@@ -967,51 +1296,76 @@ class SignalEngine:
         if not chat_id:
             return {"ok": False, "message": f"项目 `{slug}` 尚未配置 Beeper 独立指令会话"}
 
-        briefing = self.get_daily_briefing(project_slug=slug)
-        topics = briefing.get("top_topics", [])[:6]
-        by_ch = briefing.get("by_channel") or {}
-        gh_cnt = (by_ch.get("github_pr", {}).get("total", 0)) + (by_ch.get("github_issue", {}).get("total", 0))
-        gh_live = (by_ch.get("github_pr", {}).get("live", 0)) + (by_ch.get("github_issue", {}).get("live", 0))
-        x_cnt = by_ch.get("x", {}).get("total", 0)
-        x_live = by_ch.get("x", {}).get("live", 0)
-        dc_cnt = by_ch.get("discord", {}).get("total", 0)
-        dc_live = by_ch.get("discord", {}).get("live", 0)
-        rd_cnt = by_ch.get("reddit", {}).get("total", 0)
-        lines = [
-            f"**🛡️ [{group_name}] Signal-First 司令部 · 跨渠道去重简报**",
-            (
-                f"- **扫描总消息**：{briefing.get('scanned_total', 0)} 条 · "
-                f"**拦截纯噪音**：{briefing.get('noise_blocked', 0)} 条（{briefing.get('noise_ratio_pct', 0)}%） · "
-                f"**剥离 FAQ**：{briefing.get('support_faq_count', 0)} 条 · "
-                f"**有效去重议题**：{briefing.get('active_topics_count', 0)} 个"
-            ),
-            (
-                f"- **来源分布**：GitHub {gh_cnt}（实时 {gh_live}） · "
-                f"X {x_cnt}（实时 {x_live}） · "
-                f"Discord {dc_cnt}（实时 {dc_live}） · Reddit {rd_cnt}"
-            ),
-            "",
-            "**高优先跨渠道有效议题（客观 7 维呈现，无黑盒打分）：**",
-        ]
-        if not topics:
-            lines.append("- 当前暂无已入库议题（发送 `/sync` 立即拉取最新实时信号）。")
-        for t in topics:
-            dims = t.get("dimensions", {})
-            reach = (dims.get("independent_reach") or {}).get("value", "")
-            ev = (dims.get("evidence_completeness") or {}).get("value", "")
-            prs = t.get("linked_pr_numbers") or []
-            pr_str = f" · 关联 PR #{', #'.join(str(p) for p in prs)}" if prs else ""
-            lines.append(f"- **Topic #{t['id']}｜{t['title']}**（`{t['module']}`{pr_str}）— {reach} · {ev}")
-
-        lines.append("")
-        lines.append("> 💡 Safe-by-Default 已开启：所有外部 Discord / X 回复仅写入原生草稿箱，绝不自动对外发送。")
-        res = await self.beeper.send_message(chat_id, "\n".join(lines))
+        res = await self._send_project_update(slug, chat_id, self.format_briefing(slug, group_name), "brief")
         return {
             "ok": bool(res.get("ok")),
             "chat_id": chat_id,
             "project_slug": slug,
             "message": f"已将 [{group_name}] 今日去重简报推送至 Beeper 会话" if res.get("ok") else res.get("message", "推送失败"),
         }
+
+    def format_briefing(self, slug: str, group_name: str, *, include_comments: bool = True) -> str:
+        topics = self.list_topics(
+            status="active", project_slug=slug, limit=3, include_quotes=False, evidence_kind="report",
+        )
+        evidence = self.topic_source_rows(
+            slug, [topic["id"] for topic in topics], limit_per_topic=2, evidence_kind="report",
+        )
+        feedback_counts = self.feedback_platform_counts(slug, evidence_kind=None if include_comments else "report")
+        sources_summary = " · ".join(
+            f"{_PLATFORM_LABELS.get(platform, platform.title())} {count} 条"
+            for platform, count in sorted(feedback_counts.items())
+        )
+        profile, question = project_reply_profile(slug)
+        lines = [
+            f"**[{group_name}] {profile} · 跨渠道去重简报**",
+            f"- 已收录产品问题与反馈 · {sources_summary}" if sources_summary else "- 暂无已收录的产品问题与反馈。",
+        ]
+
+        recent = self.list_product_feedback(slug, report_limit=2, comment_limit=3 if include_comments else 0)
+        lines.extend(("", "**产品报告**"))
+        if recent["reports"]:
+            self._append_briefing_sources(lines, recent["reports"])
+        else:
+            lines.append("- 暂无已收录的产品报告。")
+
+        lines.extend(("", "**待看议题**"))
+        if not topics:
+            lines.append("- 当前暂无已归并的产品问题。")
+        for t in topics:
+            dims = t.get("dimensions", {})
+            reach = (dims.get("independent_reach") or {}).get("value", "")
+            links = []
+            for row in evidence.get(t["id"], []):
+                platform = platform_for_source(row["source_type"])
+                platform_label = _PLATFORM_LABELS.get(platform, platform.title())
+                name = row["title"] if row["source_type"] in ("github_pr", "github_issue") else row["channel_name"]
+                label = f"{platform_label} · {name[:45]}" if name else platform_label
+                links.append(format_source_link(row, label))
+            notes = " · ".join(filter(None, [reach, *links]))
+            lines.append(f"- **Topic #{t['id']}｜{t['title']}**（`{t['module']}`）— {notes}")
+
+        if recent["comments"]:
+            lines.extend(("", "**社区评论**"))
+            self._append_briefing_sources(lines, recent["comments"])
+
+        lines.extend(("", "**继续查看**",
+                    "- 最新产品反馈用 `/updates`。查历史记录用 `/search <关键词>`。",
+                      f"- 想看行动建议，试试 `/brief {question}`。"))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _append_briefing_sources(lines: list[str], items: list[dict[str, Any]]) -> None:
+        by_platform: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            by_platform.setdefault(item["platform"], []).append(item)
+        for platform, reports in by_platform.items():
+            label = _PLATFORM_LABELS.get(platform, platform.title())
+            lines.extend(("", f"**{label} 反馈** · `/updates {platform}`"))
+            for item in reports:
+                title = item["title"][:100]
+                source = format_source_link(item, title) or title
+                lines.append(f"- {source} · {item['created_at'][:10]}")
 
     def list_topics(
         self,
@@ -1022,86 +1376,220 @@ class SignalEngine:
         multi_channel_only: bool = False,
         sort_by: str = "recent",
         project_slug: str | None = None,
+        topic_id: int | None = None,
+        limit: int | None = None,
+        include_quotes: bool = True,
+        feedback_only: bool = False,
+        evidence_kind: EvidenceKind | None = None,
     ) -> list[dict[str, Any]]:
-        with self.db.connect() as conn:
-            if project_slug:
-                rows = conn.execute(
-                    "SELECT * FROM topics WHERE project_slug = ? ORDER BY last_activity_at DESC",
-                    (project_slug.strip().lower(),),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM topics ORDER BY last_activity_at DESC").fetchall()
-            out: list[dict[str, Any]] = []
-            for r in rows:
-                t = dict(r)
-                dims = json.loads(t.pop("dimensions_json", "{}") or "{}")
-                pr_nums = json.loads(t.pop("linked_pr_numbers_json", "[]") or "[]")
-                msgs = conn.execute(
-                    """
-                    SELECT rm.*, cu.display_name AS canonical_name, cu.role_badges_json, cu.is_priority_watch
-                    FROM raw_messages rm
-                    LEFT JOIN canonical_users cu ON rm.canonical_user_id = cu.id
-                    WHERE rm.topic_id = ? AND rm.triage_pool = 'signal'
-                    ORDER BY rm.created_at DESC
-                    """,
-                    (t["id"],),
-                ).fetchall()
-                if not msgs:
-                    continue
-                if not dims:
-                    dims = self.recompute_topic_dimensions(t["id"]) or {}
-                quotes = []
-                for m in msgs:
-                    quotes.append(
-                        {
-                            "id": m["id"],
-                            "source_type": m["source_type"],
-                            "channel_name": m["channel_name"],
-                            "chat_id": m["chat_id"],
-                            "url": m["url"],
-                            "author_handle": m["author_handle"],
-                            "author_display": m["canonical_name"] or m["author_display"],
-                            "canonical_user_id": m["canonical_user_id"],
-                            "is_priority_watch": bool(m["is_priority_watch"]),
-                            "title": m["title"],
-                            "content": m["original_content"],
-                            "triage_reason": m["triage_reason"],
-                            "triage_method": m["triage_method"],
-                            "metadata": json.loads(m["metadata_json"] or "{}"),
-                            "created_at": m["created_at"],
-                        }
-                    )
-                t["dimensions"] = dims
-                t["linked_pr_numbers"] = pr_nums
-                t["quotes"] = quotes
-                reach = dims.get("independent_reach", {})
-                t["unique_users"] = reach.get("unique_users", len({q["author_handle"] for q in quotes}))
-                t["channel_count"] = reach.get("channel_count", 1)
-                t["channels"] = reach.get("channels", [])
+        """Select matching topics and load source quotes only for the returned rows."""
+        if limit is not None and limit <= 0:
+            return []
+        feedback_only = feedback_only or evidence_kind is not None
+        where = [] if feedback_only else [_TOPIC_HAS_SIGNAL]
+        params: list[str | int] = []
+        if project_slug:
+            where.append("t.project_slug = ?")
+            params.append(project_slug.strip().lower())
+        if topic_id is not None:
+            where.append("t.id = ?")
+            params.append(topic_id)
+        if status == "active":
+            where.append("t.status IN ('active', 'resurfaced')")
+        elif status and status != "all":
+            where.append("t.status = ?")
+            params.append(status)
+        if module and module != "all":
+            where.append("t.module = ?")
+            params.append(module)
 
-                if status and status != "all":
-                    if status == "active" and t["status"] not in ("active", "resurfaced"):
-                        continue
-                    elif status != "active" and t["status"] != status:
-                        continue
-                if module and module != "all" and t["module"] != module:
-                    continue
-                if with_pr_only and not pr_nums:
-                    continue
-                if multi_channel_only and t["channel_count"] < 2:
-                    continue
-                out.append(t)
+        # Dimension filters and ranking must run before limiting, but recent
+        # views can limit in SQLite without building all project topics.
+        recent = sort_by not in ("mentions", "channels")
+        order_by = "t.last_activity_at DESC"
+        fields, from_sql = "t.*", "topics t"
+        if feedback_only:
+            fields += ", report.title AS feedback_title, report.sanitized_content AS feedback_summary"
+            from_sql += f""" JOIN raw_messages AS report ON report.id = (
+                SELECT rm.id FROM raw_messages rm
+                WHERE rm.project_slug = t.project_slug AND rm.topic_id = t.id AND rm.is_sandbox = 0
+                  AND rm.triage_pool = 'signal' AND ({feedback_condition('rm', evidence_kind)})
+                ORDER BY (rm.source_type = 'github_issue') DESC, rm.created_at DESC, rm.id DESC LIMIT 1
+            )"""
+            order_by = "report.created_at DESC, report.id DESC"
+        if recent:
+            order_by = "CASE WHEN t.status = 'resurfaced' THEN 1 ELSE 0 END DESC, " + order_by
+        filters = " WHERE " + " AND ".join(where) if where else ""
+        sql = f"SELECT {fields} FROM {from_sql}{filters} ORDER BY {order_by}"
+        if limit is not None and recent and not (with_pr_only or multi_channel_only):
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self.db.connect() as conn:
+            if feedback_only:
+                register_product_feedback(conn)
+            rows = conn.execute(sql, params).fetchall()
+            feedback_reach = self._topic_feedback_reach(
+                conn, [row["id"] for row in rows], evidence_kind=evidence_kind,
+            ) if feedback_only else {}
+
+        topics: list[dict[str, Any]] = []
+        missing_reach: list[int] = []
+        for row in rows:
+            topic = dict(row)
+            dimensions = json.loads(topic.pop("dimensions_json", "{}") or "{}")
+            linked_prs = json.loads(topic.pop("linked_pr_numbers_json", "[]") or "[]")
+            if with_pr_only and not linked_prs:
+                continue
+            if feedback_only:
+                summary = " ".join((topic.pop("feedback_summary") or "").split())[:220]
+                topic["title"] = " ".join((topic.pop("feedback_title") or "").split())[:160] or summary or "产品反馈"
+                topic["summary"] = summary
+                dimensions = {"independent_reach": feedback_reach[topic["id"]]}
+            elif not dimensions:
+                dimensions = self.recompute_topic_dimensions(topic["id"]) or {}
+            reach = dimensions.get("independent_reach", {})
+            channel_count = reach.get("channel_count", 1)
+            if multi_channel_only and channel_count < 2:
+                continue
+            topic.update(
+                dimensions=dimensions,
+                linked_pr_numbers=linked_prs,
+                quotes=[],
+                unique_users=reach.get("unique_users", 0),
+                channel_count=channel_count,
+                channels=reach.get("channels", []),
+            )
+            if "unique_users" not in reach:
+                missing_reach.append(topic["id"])
+            topics.append(topic)
+
+        # Stored dimensions normally supply this count. Retain compatibility
+        # with legacy rows that have dimensions without independent reach.
+        if missing_reach:
+            counts: dict[int, int] = {}
+            with self.db.connect() as conn:
+                for start in range(0, len(missing_reach), _TOPIC_BATCH_SIZE):
+                    batch = missing_reach[start:start + _TOPIC_BATCH_SIZE]
+                    placeholders = ", ".join("?" for _ in batch)
+                    counts.update(conn.execute(
+                        f"""
+                        SELECT t.id, COUNT(DISTINCT rm.author_handle)
+                        FROM topics t JOIN raw_messages rm
+                          ON rm.topic_id = t.id AND rm.project_slug = t.project_slug
+                        WHERE t.id IN ({placeholders}) AND rm.triage_pool = 'signal'
+                        GROUP BY t.id
+                        """,
+                        batch,
+                    ).fetchall())
+            for topic in topics:
+                if topic["id"] in counts:
+                    topic["unique_users"] = counts[topic["id"]]
 
         if sort_by == "mentions":
-            out.sort(key=lambda x: (x["status"] != "resurfaced", -x["unique_users"], -x["channel_count"]))
+            topics.sort(key=lambda t: (t["status"] != "resurfaced", -t["unique_users"], -t["channel_count"]))
         elif sort_by == "channels":
-            out.sort(key=lambda x: (x["status"] != "resurfaced", -x["channel_count"], -x["unique_users"]))
-        else:
-            out.sort(key=lambda x: (x["status"] != "resurfaced", x["last_activity_at"]), reverse=False)
-            out.sort(key=lambda x: (1 if x["status"] == "resurfaced" else 0, x["last_activity_at"]), reverse=True)
-        return out
+            topics.sort(key=lambda t: (t["status"] != "resurfaced", -t["channel_count"], -t["unique_users"]))
+        if limit is not None:
+            topics = topics[:limit]
+        if include_quotes and topics:
+            self._load_topic_quotes(topics, feedback_only=feedback_only, evidence_kind=evidence_kind)
+        return topics
 
-    async def snooze_topic(self, topic_id: int, reason: str = "暂缓 / 下个版本再看", days: int = 7) -> dict[str, Any]:
+    @staticmethod
+    def _topic_feedback_reach(
+        conn: Connection, ids: list[int], *, evidence_kind: EvidenceKind | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        reach: dict[int, dict[str, Any]] = {}
+        for start in range(0, len(ids), _TOPIC_BATCH_SIZE):
+            batch = ids[start : start + _TOPIC_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""SELECT rm.topic_id, COUNT(*) AS mentions, GROUP_CONCAT(DISTINCT rm.source_type) AS sources,
+                           COUNT(DISTINCT COALESCE('user:' || rm.canonical_user_id,
+                                 rm.source_type || ':' || LOWER(rm.author_handle))) AS users
+                    FROM raw_messages rm
+                    JOIN topics t ON t.id = rm.topic_id AND t.project_slug = rm.project_slug
+                    WHERE rm.topic_id IN ({placeholders}) AND rm.is_sandbox = 0
+                      AND rm.triage_pool IN ('signal', 'support_faq') AND ({feedback_condition('rm', evidence_kind)})
+                    GROUP BY rm.topic_id""",
+                batch,
+            )
+            for row in rows:
+                platforms = sorted({platform_for_source(source) for source in row["sources"].split(",")})
+                labels = [_PLATFORM_LABELS.get(platform, platform.title()) for platform in platforms]
+                reach[row["topic_id"]] = {
+                    "label": "独立影响广度",
+                    "value": f"{row['users']} 位反馈者 · {'、'.join(labels)}",
+                    "unique_users": row["users"],
+                    "channel_count": len(platforms),
+                    "channels": labels,
+                    "total_mentions": row["mentions"],
+                }
+        return reach
+
+    def _load_topic_quotes(
+        self, topics: list[dict[str, Any]], *, feedback_only: bool = False, evidence_kind: EvidenceKind | None = None,
+    ) -> None:
+        quotes_by_topic = {topic["id"]: topic["quotes"] for topic in topics}
+        ids = list(quotes_by_topic)
+        condition = "rm.triage_pool = 'signal'"
+        if feedback_only:
+            condition = (
+                f"rm.is_sandbox = 0 AND rm.triage_pool IN ('signal', 'support_faq') "
+                f"AND ({feedback_condition('rm', evidence_kind)})"
+            )
+        with self.db.connect() as conn:
+            if feedback_only:
+                register_product_feedback(conn)
+            for start in range(0, len(ids), _TOPIC_BATCH_SIZE):
+                batch = ids[start:start + _TOPIC_BATCH_SIZE]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"""
+                    SELECT rm.id, rm.project_slug, rm.topic_id, rm.source_type, rm.channel_name, rm.chat_id, rm.url,
+                           rm.external_id, rm.is_sandbox,
+                           rm.author_handle, rm.author_display, rm.canonical_user_id, rm.title,
+                           rm.original_content, rm.triage_reason, rm.triage_method, rm.metadata_json,
+                           rm.created_at, cu.display_name AS canonical_name, cu.is_priority_watch
+                    FROM topics t
+                    JOIN raw_messages rm ON rm.topic_id = t.id AND rm.project_slug = t.project_slug
+                    LEFT JOIN canonical_users cu ON cu.id = rm.canonical_user_id AND cu.project_slug = rm.project_slug
+                    WHERE t.id IN ({placeholders}) AND {condition}
+                    ORDER BY rm.created_at DESC
+                    """,
+                    batch,
+                )
+                for message in rows:
+                    quotes_by_topic[message["topic_id"]].append(
+                        {
+                            "id": message["id"],
+                            "project_slug": message["project_slug"],
+                            "source_type": message["source_type"],
+                            "channel_name": message["channel_name"],
+                            "chat_id": message["chat_id"],
+                            "url": signal_source_url(message),
+                            "external_id": message["external_id"],
+                            "is_sandbox": bool(message["is_sandbox"]),
+                            "author_handle": message["author_handle"],
+                            "author_display": message["canonical_name"] or message["author_display"],
+                            "canonical_user_id": message["canonical_user_id"],
+                            "is_priority_watch": bool(message["is_priority_watch"]),
+                            "title": message["title"],
+                            "content": message["original_content"],
+                            "triage_reason": message["triage_reason"],
+                            "triage_method": message["triage_method"],
+                            "metadata": json.loads(message["metadata_json"] or "{}"),
+                            "created_at": message["created_at"],
+                        }
+                    )
+
+    async def snooze_topic(
+        self, topic_id: int, reason: str = "暂缓 / 下个版本再看", days: int = 7, *, project_slug: str | None = None
+    ) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            topic = conn.execute("SELECT project_slug FROM topics WHERE id = ?", (topic_id,)).fetchone()
+        if not topic or (project_slug is not None and topic["project_slug"] != project_slug):
+            raise ValueError("Topic not found")
         dims = self.recompute_topic_dimensions(topic_id) or {}
         reach = dims.get("independent_reach", {})
         until_iso = (datetime.now(timezone.utc) + timedelta(days=days)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -1118,18 +1606,20 @@ class SignalEngine:
                 (reason, until_iso, reach.get("unique_users", 1), reach.get("channel_count", 1), now, topic_id),
             )
             msg = conn.execute(
-                "SELECT chat_id FROM raw_messages WHERE topic_id = ? AND chat_id != '' LIMIT 1", (topic_id,)
+                """SELECT chat_id, source_type FROM raw_messages WHERE topic_id = ? AND project_slug = ?
+                   AND source_type IN ('discord', 'x') AND chat_id LIKE '!%' LIMIT 1""",
+                (topic_id, topic["project_slug"]),
             ).fetchone()
-        if msg and msg["chat_id"]:
+        if msg and classify_beeper_channel((await self.beeper.get_chat(msg["chat_id"])) or {}) == msg["source_type"]:
             rem = await self.beeper.set_chat_reminder(msg["chat_id"], until_iso)
             beeper_note = rem.get("message", "")
         return {"ok": True, "topic_id": topic_id, "status": "snoozed", "snooze_until": until_iso, "beeper_reminder": beeper_note}
 
-    async def simulate_resurface_spike(self, topic_id: int) -> dict[str, Any]:
+    async def simulate_resurface_spike(self, topic_id: int, *, project_slug: str | None = None) -> dict[str, Any]:
         """Add 2 new independent users across channels to a snoozed topic so founder can verify threshold re-surface immediately."""
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
-            if not row:
+            if not row or (project_slug is not None and row["project_slug"] != project_slug):
                 raise ValueError("Topic not found")
             topic = dict(row)
 
@@ -1138,7 +1628,7 @@ class SignalEngine:
             ("reddit", "r/OpenSourceAI", f"u/spike_builder_{topic_id}_b"),
         ]
         resolved_users = [
-            (src, chan, author, self.memory.resolve_or_create_user(src, author, author, ["新发版复现用户"]))
+            (src, chan, author, self.memory.resolve_or_create_user(src, author, author, ["新发版复现用户"], project_slug=topic["project_slug"]))
             for src, chan, author in spike_specs
         ]
 
@@ -1150,12 +1640,13 @@ class SignalEngine:
                 conn.execute(
                     """
                     INSERT INTO raw_messages
-                    (source_type, external_id, channel_name, chat_id, url, author_handle, author_display,
+                    (project_slug, source_type, external_id, channel_name, chat_id, url, author_handle, author_display,
                      canonical_user_id, title, original_content, sanitized_content, triage_pool, triage_reason,
                      triage_method, is_borderline, topic_id, metadata_json, is_sandbox, created_at, ingested_at)
-                    VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, 'signal', '新独立用户补充复现证据', 'rules', 0, ?, ?, 1, ?, ?)
+                    VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, 'signal', '新独立用户补充复现证据', 'rules', 0, ?, ?, 1, ?, ?)
                     """,
                     (
+                        topic["project_slug"],
                         src,
                         ext_id,
                         chan,
@@ -1183,14 +1674,18 @@ class SignalEngine:
         channel: str,
         reason: str = "",
         push_to_beeper: bool = False,
+        *,
+        project_slug: str | None = None,
     ) -> dict[str, Any]:
-        """One-click stance (adopt | snooze | decline | clarify) + channel-adapted draft + optional Beeper native draft push."""
+        """Draft a reply, optionally record an explicit decision and prefill Beeper."""
         with self.db.connect() as conn:
             topic = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
-            if not topic:
+            if not topic or (project_slug is not None and topic["project_slug"] != project_slug):
                 raise ValueError("Topic not found")
+            topic_slug = topic["project_slug"]
             msgs = conn.execute(
-                "SELECT * FROM raw_messages WHERE topic_id = ? ORDER BY created_at DESC", (topic_id,)
+                "SELECT * FROM raw_messages WHERE topic_id = ? AND project_slug = ? ORDER BY created_at DESC",
+                (topic_id, topic_slug),
             ).fetchall()
 
         now = utcnow_iso()
@@ -1204,7 +1699,7 @@ class SignalEngine:
                             (m["canonical_user_id"],),
                         )
         elif action_type == "snooze":
-            await self.snooze_topic(topic_id, reason or "暂缓 / 下个版本再看")
+            await self.snooze_topic(topic_id, reason or "暂缓 / 下个版本再看", project_slug=topic_slug)
         elif action_type == "decline":
             with self.db.connect() as conn:
                 conn.execute(
@@ -1213,58 +1708,57 @@ class SignalEngine:
                 )
 
         tone_map = {
-            "github": "严谨专业、直指技术细节与代码/测试标准，使用简洁英文或中英双语。",
-            "discord": "社区友好、透明坦诚、有主理人温度，适合开源群聊。",
-            "x": "简短精炼、有网感、不超过 240 字符，适合 X 公开回复或私信。",
-            "reddit": "坦诚有干货、尊重技术社区氛围，避免营销腔。",
+            "github": "Focus on the relevant code, tests, and next step.",
+            "discord": "Use a friendly, direct tone.",
+            "x": "Use no more than 240 characters.",
+            "reddit": "Give a direct, factual answer to the issue raised.",
         }
+        if channel == "auto":
+            channel = next((m["source_type"] for m in msgs if m["source_type"] in tone_map), "github")
         action_desc = {
-            "adopt": "采纳该信号/PR，同步后续排期或合并计划",
-            "snooze": "已知晓但本版本暂缓，说明原因与后续唤醒计划",
-            "decline": "礼貌但清晰地婉拒（如撞上 NON_GOALS 或水 PR），附上具体理由",
-            "clarify": "追问补齐上下文（Clarification Boomerang）：礼貌要求补充 SVML 片段、报错日志、OS/Node 版本或复现步骤",
+            "reply": "感谢反馈并回应目前掌握的信息。只陈述已知内容，保持当前议题状态，不承诺采纳、排期或交付。",
+            "adopt": "State that the maintainer accepted the item. Give a schedule or merge plan only if the input confirms it.",
+            "snooze": "State that the item is on hold. Give the reason or review condition if known.",
+            "decline": "State the decision and give the specific reason if known.",
+            "clarify": "Ask for the smallest missing details needed to reproduce the issue.",
         }.get(action_type, action_type)
 
         quotes_snippet = "\n".join(f"- [{m['source_type']}] {m['author_display']}: {m['sanitized_content'][:220]}" for m in msgs[:4])
-        topic_slug = (topic["project_slug"] if "project_slug" in topic.keys() else "hypit") or "hypit"
-        group = self.db.get_project_group(topic_slug) or self.db.get_active_project_group()
+        group = self.db.get_project_group(topic_slug) or {}
         project_label = group.get("name") or topic_slug
         project_desc = group.get("description") or project_label
         llm_draft = await self.llm.chat_text(
             system_prompt=(
                 f"You draft replies for the maintainer/founder of '{project_label}' ({project_desc}). "
                 f"Channel style ({channel}): {tone_map.get(channel, '')} "
-                f"Output ONLY the ready-to-send reply text, no preamble."
+                "Use the reporter's language in the evidence unless the maintainer requests another language. "
+                "Return the draft text. Use only dates, decisions, and commitments supported by the input."
             ),
             user_prompt=(
                 f"Action: {action_desc}\nFounder note/reason: {reason or 'None'}\n"
                 f"Topic: {topic['title']}\nSummary: {topic['summary']}\nEvidence:\n{quotes_snippet}"
             ),
         )
-        draft_text = llm_draft or self._fallback_draft(topic["title"], action_type, channel, reason)
+        draft_text = llm_draft or self._fallback_draft(topic["title"], action_type, channel, reason, project_name=project_label)
 
         beeper_chat_id = ""
         for m in msgs:
-            if m["chat_id"] and (
-                (channel == "discord" and m["source_type"] == "discord")
-                or (channel == "x" and m["source_type"] == "x")
-            ):
+            if channel in ("discord", "x") and m["source_type"] == channel and (m["chat_id"] or "").startswith("!"):
                 beeper_chat_id = m["chat_id"]
                 break
-        if not beeper_chat_id:
-            for m in msgs:
-                if m["chat_id"]:
-                    beeper_chat_id = m["chat_id"]
-                    break
 
         pushed = 0
         push_status = "已保存在本地草稿箱（Safe-by-Default，未自动发送）"
         if push_to_beeper and channel in ("discord", "x", "github"):
-            push_res = await self.beeper.write_draft_in_place(
-                beeper_chat_id, draft_text, fallback_chat_id=group.get("demo_chat_id") or None
-            )
-            pushed = 1 if push_res.get("ok") else 0
-            push_status = push_res.get("message", push_status)
+            if action_type != "reply" and beeper_chat_id and classify_beeper_channel((await self.beeper.get_chat(beeper_chat_id)) or {}) != channel:
+                beeper_chat_id = ""
+            target_chat_id = group.get("demo_chat_id") if action_type == "reply" else (beeper_chat_id or group.get("demo_chat_id"))
+            if target_chat_id:
+                push_res = await self.beeper.write_draft_in_place(target_chat_id, draft_text)
+                pushed = 1 if push_res.get("ok") else 0
+                push_status = push_res.get("message", push_status)
+                if pushed:
+                    beeper_chat_id = target_chat_id
 
         with self.db.connect() as conn:
             cur = conn.execute(
@@ -1277,133 +1771,140 @@ class SignalEngine:
             draft_row = dict(conn.execute("SELECT * FROM drafts WHERE id = ?", (cur.lastrowid,)).fetchone())
         return {"ok": True, "draft": draft_row}
 
-    def _fallback_draft(self, title: str, action_type: str, channel: str, reason: str) -> str:
-        why = f"（{reason}）" if reason else ""
-        if action_type == "clarify":
-            if channel == "x":
-                return f"Thanks for flagging this! Could you share your OS + minimal SVML snippet / error log so we can repro fast?"
-            if channel == "github":
-                return (
-                    f"Thanks for reporting `{title}`! To reproduce this reliably, could you please share:\n"
-                    f"1. OS / Node / FFmpeg version\n2. Minimal SVML script triggering the issue\n3. Full stdout/stderr log snippet"
-                )
-            return f"感谢反馈「{title}」！为了快速定位，方便贴一下你的系统环境、最小复现 SVML 片段以及完整报错日志吗？补齐后我这边直接跟进。"
-        if action_type == "decline":
-            if channel == "github":
-                return f"Thanks for taking the time to submit this. We're going to pass on this direction for now{why} to keep hypit focused on Video-as-Code / SVML primitives."
-            if channel == "x":
-                return f"Appreciate the idea! Keeping hypit strictly Video-as-Code right now{why}, so we're passing on this one."
-            return f"感谢提议！为了保证 hypit 专注在 Video-as-Code / SVML 核心架构上，这个方向我们目前决定暂不纳入{why}，欢迎继续提引擎层面的改进建议。"
-        if action_type == "snooze":
-            if channel == "x":
-                return f"Logged & tracked! Focusing on core runtime stability first{why} — we'll revisit this in the next milestone."
-            return f"已收到并记入观察池！当前版本优先攻坚核心稳定性{why}，暂缓到下个版本评估；如果社区复现增多会自动拉回优先队列。"
-        # adopt
-        if channel == "github":
-            return f"Solid catch — we're adopting this for the current milestone{why}. Reviewing the implementation details and test coverage next."
-        if channel == "x":
-            return f"Great signal — adopting this now{why}. Will tag you once the fix lands!"
-        if channel == "reddit":
-            return f"Really appreciate the concrete breakdown here. We're adopting this into our active hypit sprint{why} and will follow up with the release notes once merged."
-        return f"非常有价值的反馈，已正式采纳进入当前开发排期{why}！合并修复后会第一时间回来同步大家。"
+    def _fallback_draft(self, title: str, action_type: str, channel: str, reason: str, *, project_name: str = "hypit") -> str:
+        chinese = bool(re.search(r"[\u3400-\u9fff]", title)) or (
+            channel == "discord" and bool(re.search(r"[\u3400-\u9fff]", reason or ""))
+        )
+        if chinese:
+            replies = {
+                "reply": f"谢谢你反馈「{title}」。",
+                "clarify": f"谢谢你报告「{title}」。请发一下软件版本和能重现问题的最短步骤。也请附上报错日志。",
+                "decline": f"我们决定暂不为 {project_name} 做这项改动。",
+                "snooze": f"我们暂缓 {project_name} 的这项改动。",
+                "adopt": f"我们已将这项改动加入 {project_name} 的计划。",
+            }
+        else:
+            replies = {
+                "reply": f"Thank you for your feedback about {title}.",
+                "clarify": f"Thank you for the report about {title}. Send the software version and the steps to show the problem. Include the error log.",
+                "decline": f"We will not make this change to {project_name} at this time.",
+                "snooze": f"We put this change to {project_name} on hold.",
+                "adopt": f"We added this change to the plan for {project_name}.",
+            }
+        reply = replies.get(action_type, replies["reply"])
+        note = (reason or "").strip()
+        if note and action_type in ("adopt", "snooze", "decline"):
+            reply = f"{reply}\n\n{note}"
+        return reply
 
-    def get_daily_briefing(self, project_slug: str | None = None) -> dict[str, Any]:
+    def get_daily_briefing(
+        self, project_slug: str | None = None, *, include_details: bool = True, include_quotes: bool = True
+    ) -> dict[str, Any]:
         slug = project_slug.strip().lower() if project_slug else None
         where_sql = "WHERE project_slug = ?" if slug else ""
         and_sql = "AND project_slug = ?" if slug else ""
-        p_tuple = (slug,) if slug else ()
+        topic_scope = "AND t.project_slug = ?" if slug else ""
+        params = (slug,) if slug else ()
+        faq_rows, noise_rows, spot_checks = [], [], []
         with self.db.connect() as conn:
-            total = conn.execute(f"SELECT COUNT(*) FROM raw_messages {where_sql}", p_tuple).fetchone()[0]
-            noise = conn.execute(
-                f"SELECT COUNT(*) FROM raw_messages WHERE triage_pool = 'noise' {and_sql}", p_tuple
-            ).fetchone()[0]
-            faq = conn.execute(
-                f"SELECT COUNT(*) FROM raw_messages WHERE triage_pool = 'support_faq' {and_sql}", p_tuple
-            ).fetchone()[0]
-            signal = conn.execute(
-                f"SELECT COUNT(*) FROM raw_messages WHERE triage_pool = 'signal' {and_sql}", p_tuple
-            ).fetchone()[0]
-            faq_rows = conn.execute(
-                f"SELECT id, source_type, channel_name, author_display, title, triage_reason, created_at FROM raw_messages WHERE triage_pool = 'support_faq' {and_sql} ORDER BY created_at DESC LIMIT 12",
-                p_tuple,
-            ).fetchall()
-            noise_rows = conn.execute(
-                f"SELECT id, source_type, channel_name, chat_id, author_display, title, original_content, triage_reason, created_at FROM raw_messages WHERE triage_pool = 'noise' {and_sql} ORDER BY created_at DESC LIMIT 12",
-                p_tuple,
-            ).fetchall()
-            spot_checks = conn.execute(
-                f"""
-                SELECT id, source_type, channel_name, author_display, title, original_content, triage_pool, triage_reason, spot_check_verdict, created_at
-                FROM raw_messages
-                WHERE is_borderline = 1 AND spot_check_verdict = '' {and_sql}
-                ORDER BY created_at DESC LIMIT 3
-                """,
-                p_tuple,
-            ).fetchall()
             channel_rows = conn.execute(
                 f"""
                 SELECT source_type,
                        COUNT(*) AS total,
-                       SUM(CASE WHEN is_sandbox = 0 THEN 1 ELSE 0 END) AS live,
-                       SUM(CASE WHEN triage_pool = 'signal' THEN 1 ELSE 0 END) AS signals
-                FROM raw_messages
-                {where_sql}
+                       COUNT(CASE WHEN is_sandbox = 0 THEN 1 END) AS live,
+                       COUNT(CASE WHEN triage_pool = 'signal' THEN 1 END) AS signals,
+                       COUNT(CASE WHEN triage_pool = 'noise' THEN 1 END) AS noise,
+                       COUNT(CASE WHEN triage_pool = 'support_faq' THEN 1 END) AS faq
+                FROM raw_messages {where_sql}
                 GROUP BY source_type
                 """,
-                p_tuple,
+                params,
             ).fetchall()
+            topic_counts = dict(conn.execute(
+                f"""
+                SELECT t.status, COUNT(*) FROM topics t
+                WHERE t.status IN ('active', 'resurfaced', 'snoozed') {topic_scope}
+                  AND {_TOPIC_HAS_SIGNAL}
+                GROUP BY t.status
+                """,
+                params,
+            ).fetchall())
+            if include_details:
+                faq_rows = conn.execute(
+                    f"""
+                    SELECT id, source_type, channel_name, author_display, title, triage_reason, created_at
+                    FROM raw_messages WHERE triage_pool = 'support_faq' {and_sql}
+                    ORDER BY created_at DESC LIMIT 12
+                    """,
+                    params,
+                ).fetchall()
+                noise_rows = conn.execute(
+                    f"""
+                    SELECT id, source_type, channel_name, chat_id, author_display, title, original_content, triage_reason, created_at
+                    FROM raw_messages WHERE triage_pool = 'noise' {and_sql}
+                    ORDER BY created_at DESC LIMIT 12
+                    """,
+                    params,
+                ).fetchall()
+                spot_checks = conn.execute(
+                    f"""
+                    SELECT id, source_type, channel_name, author_display, title, original_content, triage_pool,
+                           triage_reason, spot_check_verdict, created_at
+                    FROM raw_messages
+                    WHERE is_borderline = 1 AND spot_check_verdict = '' {and_sql}
+                    ORDER BY created_at DESC LIMIT 3
+                    """,
+                    params,
+                ).fetchall()
         by_channel = {
-            r["source_type"]: {
-                "total": int(r["total"] or 0),
-                "live": int(r["live"] or 0),
-                "signals": int(r["signals"] or 0),
-            }
-            for r in channel_rows
+            row["source_type"]: {key: row[key] for key in ("total", "live", "signals")} for row in channel_rows
         }
-        topics = self.list_topics(status="active", project_slug=slug)
-        resurfaced = [t for t in topics if t["status"] == "resurfaced"]
-        snoozed = self.list_topics(status="snoozed", project_slug=slug)
-        noise_ratio_pct = round((noise / total) * 100) if total > 0 else 0
+        total = sum(row["total"] for row in channel_rows)
+        noise = sum(row["noise"] for row in channel_rows)
+        resurfaced = topic_counts.get("resurfaced", 0)
         return {
             "project_slug": slug or "all",
             "generated_at": utcnow_iso(),
             "scanned_total": total,
             "noise_blocked": noise,
-            "noise_ratio_pct": noise_ratio_pct,
-            "support_faq_count": faq,
-            "signal_messages": signal,
-            "active_topics_count": len(topics),
-            "resurfaced_count": len(resurfaced),
-            "snoozed_count": len(snoozed),
-            "faq_items": [dict(r) for r in faq_rows],
-            "noise_items": [dict(r) for r in noise_rows],
+            "noise_ratio_pct": round((noise / total) * 100) if total else 0,
+            "support_faq_count": sum(row["faq"] for row in channel_rows),
+            "signal_messages": sum(row["signals"] for row in channel_rows),
+            "active_topics_count": topic_counts.get("active", 0) + resurfaced,
+            "resurfaced_count": resurfaced,
+            "snoozed_count": topic_counts.get("snoozed", 0),
+            "faq_items": [dict(row) for row in faq_rows],
+            "noise_items": [dict(row) for row in noise_rows],
             "by_channel": by_channel,
-            "borderline_spot_checks": [dict(r) for r in spot_checks],
-            "top_topics": topics[:6],
+            "borderline_spot_checks": [dict(row) for row in spot_checks],
+            "top_topics": self.list_topics(status="active", project_slug=slug, limit=6, include_quotes=include_quotes),
         }
 
-    def submit_spot_check(self, raw_message_id: int, verdict: str, rationale: str = "") -> dict[str, Any]:
+    def submit_spot_check(
+        self, raw_message_id: int, verdict: str, rationale: str = "", *, project_slug: str | None = None
+    ) -> dict[str, Any]:
         """3-second founder spot check: keep_signal | good_drop | move_faq. Updates Episodic Memory & triggers Promotion Gate."""
         if verdict not in ("keep_signal", "good_drop", "move_faq"):
             raise ValueError("verdict must be keep_signal | good_drop | move_faq")
         with self.db.connect() as conn:
             msg = conn.execute("SELECT * FROM raw_messages WHERE id = ?", (raw_message_id,)).fetchone()
-            if not msg:
+            if not msg or (project_slug is not None and msg["project_slug"] != project_slug):
                 raise ValueError("Message not found")
+            slug = msg["project_slug"]
             orig_pool = msg["triage_pool"]
             new_pool = {"keep_signal": "signal", "good_drop": "noise", "move_faq": "support_faq"}[verdict]
-            topic_id = msg["topic_id"]
+            original_topic_id = topic_id = msg["topic_id"]
             if new_pool == "signal" and not topic_id:
                 mod = self._detect_module(f"{msg['title']} {msg['original_content']}", json.loads(msg["metadata_json"] or "{}"))
-                topic_id = self._find_or_create_topic(conn, msg["title"], msg["original_content"], mod, msg["created_at"])
+                topic_id = self._find_or_create_topic(conn, msg["title"], msg["original_content"], mod, msg["created_at"], project_slug=slug)
             elif new_pool != "signal":
                 topic_id = None
             conn.execute(
                 "UPDATE raw_messages SET triage_pool = ?, topic_id = ?, spot_check_verdict = ? WHERE id = ?",
                 (new_pool, topic_id, verdict, raw_message_id),
             )
-        if topic_id:
-            self.recompute_topic_dimensions(topic_id)
+        for affected_id in {topic_id, original_topic_id} - {None}:
+            self.recompute_topic_dimensions(affected_id)
 
         case = self.memory.record_episodic_case(
             raw_message_id=raw_message_id,
@@ -1413,6 +1914,7 @@ class SignalEngine:
             founder_verdict=verdict,
             rationale=rationale or f"主理人灰区抽检判定: {verdict}",
             tags=[msg["source_type"], new_pool],
+            project_slug=slug,
         )
 
         gate_result = None
@@ -1427,10 +1929,13 @@ class SignalEngine:
                 pattern_keywords=kws,
                 explicit_command=False,
                 created_by="spot_check",
+                project_slug=slug,
             )
         return {"ok": True, "new_pool": new_pool, "episodic_case": case, "promotion_gate": gate_result}
 
-    def merge_topics(self, target_topic_id: int, source_topic_id: int) -> dict[str, Any]:
+    def merge_topics(
+        self, target_topic_id: int, source_topic_id: int, *, project_slug: str | None = None
+    ) -> dict[str, Any]:
         if target_topic_id == source_topic_id:
             raise ValueError("不能合并同一个议题")
         with self.db.connect() as conn:
@@ -1438,17 +1943,23 @@ class SignalEngine:
             t2 = conn.execute("SELECT * FROM topics WHERE id = ?", (source_topic_id,)).fetchone()
             if not t1 or not t2:
                 raise ValueError("指定的议题 ID 不存在")
-            conn.execute("UPDATE raw_messages SET topic_id = ? WHERE topic_id = ?", (target_topic_id, source_topic_id))
-            conn.execute("UPDATE drafts SET topic_id = ? WHERE topic_id = ?", (target_topic_id, source_topic_id))
+            slug = t1["project_slug"]
+            if slug != t2["project_slug"] or (project_slug is not None and slug != project_slug):
+                raise ValueError("只能合并同一项目的议题")
+            conn.execute("UPDATE raw_messages SET topic_id = ? WHERE topic_id = ? AND project_slug = ?", (target_topic_id, source_topic_id, slug))
+            conn.execute("UPDATE drafts SET topic_id = ? WHERE topic_id = ? AND project_slug = ?", (target_topic_id, source_topic_id, slug))
             conn.execute("DELETE FROM topics WHERE id = ?", (source_topic_id,))
         dims = self.recompute_topic_dimensions(target_topic_id)
         return {"ok": True, "merged_into": target_topic_id, "removed": source_topic_id, "dimensions": dims}
 
-    def split_topic(self, topic_id: int) -> dict[str, Any]:
+    def split_topic(self, topic_id: int, *, project_slug: str | None = None) -> dict[str, Any]:
         with self.db.connect() as conn:
+            topic = conn.execute("SELECT project_slug FROM topics WHERE id = ?", (topic_id,)).fetchone()
+            if not topic or (project_slug is not None and topic["project_slug"] != project_slug):
+                raise ValueError("Topic not found")
             msgs = conn.execute(
-                "SELECT * FROM raw_messages WHERE topic_id = ? AND triage_pool = 'signal' ORDER BY created_at DESC",
-                (topic_id,),
+                "SELECT * FROM raw_messages WHERE topic_id = ? AND project_slug = ? AND triage_pool = 'signal' ORDER BY created_at DESC",
+                (topic_id, topic["project_slug"]),
             ).fetchall()
             if len(msgs) < 2:
                 raise ValueError("该议题下仅有 1 条原话，无需拆分")

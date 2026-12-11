@@ -7,6 +7,7 @@ import {
   Settings,
   RefreshCw,
   Sparkles,
+  Plus,
   Shield,
   CheckCircle2,
   AlertTriangle,
@@ -20,6 +21,7 @@ import { DiscoveryPage } from './pages/DiscoveryPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TopicDrawer } from './components/TopicDrawer';
+import { ProjectAccessStrip } from './components/ProjectAccessStrip';
 
 type NavTab = 'command' | 'signals' | 'discovery' | 'memory' | 'settings';
 
@@ -40,6 +42,8 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [discoveryQueries, setDiscoveryQueries] = useState<Record<string, string>>({});
+  const activeProject = status?.active_group;
 
   const showToast = useCallback((msg: string, tone: 'ok' | 'warn' | 'err' = 'ok') => {
     const id = Date.now();
@@ -101,10 +105,10 @@ export default function App() {
     }
   };
 
-  const handleSync = async () => {
+  const handleSync = async (projectSlug?: string) => {
     setSyncing(true);
     try {
-      const res = await api.runSync();
+      const res = await api.runSync(projectSlug);
       const errNote = res.errors.length > 0 ? `（${res.errors.length} 项提示）` : '';
       showToast(
         `已完成 ${res.synced_sources.length} 个监控源同步，新增入库 ${res.inserted} 条信号${errNote}`,
@@ -128,34 +132,40 @@ export default function App() {
   const navItems: Array<{
     id: NavTab;
     label: string;
+    shortLabel: string;
     icon: React.ReactNode;
     badge?: number;
   }> = [
     {
       id: 'command',
       label: '司令部简报',
+      shortLabel: '简报',
       icon: <Terminal className="h-4 w-4" />,
       badge: briefing?.borderline_spot_checks.length || undefined,
     },
     {
       id: 'signals',
       label: '去重信号流',
+      shortLabel: '信号',
       icon: <Inbox className="h-4 w-4" />,
       badge: briefing ? briefing.active_topics_count + briefing.resurfaced_count : undefined,
     },
     {
       id: 'discovery',
-      label: 'hypit 生态发现',
+      label: '社区发现',
+      shortLabel: '发现',
       icon: <Compass className="h-4 w-4" />,
     },
     {
       id: 'memory',
       label: '三层记忆审计',
+      shortLabel: '记忆',
       icon: <Brain className="h-4 w-4" />,
     },
     {
       id: 'settings',
       label: '连接与配置',
+      shortLabel: '设置',
       icon: <Settings className="h-4 w-4" />,
     },
   ];
@@ -183,11 +193,26 @@ export default function App() {
     },
   };
 
+  const selectTab = (tab: NavTab) => {
+    if (tab !== activeTab) setToast(null);
+    setActiveTab(tab);
+    window.scrollTo(0, 0);
+  };
+
+  const toastNotice = toast && (
+    <div role={toast.tone === 'err' ? 'alert' : 'status'} className="app-toast pointer-events-none fixed bottom-5 right-5 z-[60] max-w-md rounded-lg border px-3.5 py-2.5 text-xs shadow-2xl flex items-center gap-2 bg-[#141720] border-[#2E3648] text-[#ECF0F7]">
+      {toast.tone === 'ok' && <CheckCircle2 className="h-4 shrink-0 text-emerald-400 w-4" />}
+      {toast.tone === 'warn' && <AlertTriangle className="h-4 shrink-0 text-amber-400 w-4" />}
+      {toast.tone === 'err' && <XCircle className="h-4 shrink-0 text-rose-400 w-4" />}
+      <span>{toast.msg}</span>
+    </div>
+  );
+
   return (
-    <div className="min-h-screen flex bg-[#0B0C0E] text-[#E6E8EC]">
-      <aside className="w-[236px] shrink-0 border-r border-[#1D2028] bg-[#0E1014] flex flex-col justify-between sticky top-0 h-screen">
-        <div className="p-3.5 space-y-5">
-          <div className="flex items-center gap-2.5 px-1.5 pt-1">
+    <div className="app-shell flex bg-[#0B0C0E] text-[#E6E8EC]">
+      <aside className="app-sidebar flex w-[236px] shrink-0 flex-col justify-between border-r border-[#1D2028] bg-[#0E1014] sticky top-0 h-screen">
+        <div className="app-nav-inner p-3.5 space-y-5">
+          <div className="hidden lg:flex items-center gap-2.5 px-1.5 pt-1">
             <div className="h-7 w-7 rounded-lg bg-[#5E6AD2]/20 border border-[#5E6AD2]/45 flex items-center justify-center">
               <Shield className="h-4 text-[#95A0FF] w-4" />
             </div>
@@ -201,27 +226,31 @@ export default function App() {
             </div>
           </div>
 
-          <nav className="space-y-1">
+          <nav className="app-nav" aria-label="主导航">
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  type="button"
+                  onClick={() => selectTab(item.id)}
+                  aria-label={item.label}
+                  aria-current={active ? 'page' : undefined}
+                  className={`app-nav-button w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                     active
                       ? 'bg-[#191D28] text-[#F2F4FA] border border-[#293042]'
                       : 'text-[#8C95A8] hover:text-[#E2E6F0] hover:bg-[#141720] border border-transparent'
                   }`}
                 >
-                  <span className="flex items-center gap-2.5">
-                    <span className={active ? 'text-[#8F9BFF]' : 'text-[#6A7387]'}>
+                  <span className="app-nav-item flex items-center gap-2.5">
+                    <span aria-hidden="true" className={active ? 'text-[#8F9BFF]' : 'text-[#6A7387]'}>
                       {item.icon}
                     </span>
-                    {item.label}
+                    <span className="hidden lg:inline">{item.label}</span>
+                    <span className="lg:hidden">{item.shortLabel}</span>
                   </span>
                   {item.badge !== undefined && item.badge > 0 && (
-                    <span className="rounded-full bg-[#242938] px-1.5 py-0.5 font-mono text-[10px] text-[#BCC4D8]">
+                    <span className="hidden lg:inline rounded-full bg-[#242938] px-1.5 py-0.5 font-mono text-[10px] text-[#BCC4D8]">
                       {item.badge}
                     </span>
                   )}
@@ -231,7 +260,7 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="p-3.5 border-t border-[#1C2029] space-y-2 text-[11px]">
+        <div className="hidden lg:block p-3.5 border-t border-[#1C2029] space-y-2 text-[11px]">
           <div className="font-mono text-[10px] uppercase tracking-wider text-[#626B7E]">
             实时数据源状态
           </div>
@@ -293,15 +322,24 @@ export default function App() {
       </aside>
 
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-20 border-b border-[#1D2028] bg-[#0B0C0E]/90 backdrop-blur px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="font-display text-base font-semibold text-[#F3F5FA]">
-              {pageTitle[activeTab].title}
-            </h1>
-            <p className="text-xs text-[#7E879A]">{pageTitle[activeTab].subtitle}</p>
+        <header className="app-header lg:sticky lg:top-0 z-20 border-b border-[#1D2028] bg-[#0B0C0E]/90 lg:backdrop-blur px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+            <div className="min-w-0">
+              <h1 className="font-display text-base font-semibold text-[#F3F5FA]">
+                {pageTitle[activeTab].title}
+              </h1>
+              <p className="text-xs text-[#7E879A]">{pageTitle[activeTab].subtitle}</p>
+            </div>
+            <a
+              href={activeProject ? `/bot-creator?project=${encodeURIComponent(activeProject.slug)}` : '/bot-creator'}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#2C3344] bg-[#141822] px-2.5 text-xs font-medium text-[#D7DDEC] transition hover:bg-[#1C2130] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#919CFF]"
+            >
+              <Plus className="h-3.5 w-3.5 text-[#919CFF]" aria-hidden="true" />
+              Bot Creator
+            </a>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="app-header-actions flex items-center gap-2">
             <button
               onClick={handleLoadSandbox}
               disabled={syncing}
@@ -311,7 +349,7 @@ export default function App() {
               导入 hypit 沙盒
             </button>
             <button
-              onClick={handleSync}
+              onClick={() => handleSync()}
               disabled={syncing}
               className="inline-flex items-center gap-1.5 rounded-md bg-[#5E6AD2] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#6E7AF0] disabled:opacity-50 transition"
             >
@@ -319,12 +357,14 @@ export default function App() {
               {syncing ? '同步中...' : '同步真实数据源'}
             </button>
           </div>
+          {activeProject && <ProjectAccessStrip key={activeProject.slug} project={activeProject} />}
         </header>
 
-        <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+      <main className="app-main flex-1 min-w-0 p-6 max-w-[1440px] w-full mx-auto">
           {activeTab === 'command' && (
             <CommandRoomPage
               briefing={briefing}
+              projectSlug={status?.active_group?.slug}
               onSelectTopic={(t) => setSelectedTopicId(t.id)}
               onRefresh={refreshData}
               onLoadSandbox={handleLoadSandbox}
@@ -345,11 +385,16 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'discovery' && (
+          {activeTab === 'discovery' && activeProject && (
             <DiscoveryPage
+              key={activeProject.slug}
+              project={activeProject}
+              searchQuery={discoveryQueries[activeProject.slug]}
+              redditOAuthConfigured={status?.reddit.oauth_configured ?? false}
+              onSearch={(query) => setDiscoveryQueries((prev) => ({ ...prev, [activeProject.slug]: query }))}
               onRefreshGlobal={refreshData}
-              onSyncNow={handleSync}
-              onOpenSettings={() => setActiveTab('settings')}
+              onSyncNow={() => handleSync(activeProject.slug)}
+              onOpenSettings={() => selectTab('settings')}
               onToast={showToast}
             />
           )}
@@ -374,16 +419,10 @@ export default function App() {
         onClose={() => setSelectedTopicId(null)}
         onRefresh={refreshData}
         onToast={showToast}
+        notice={toastNotice}
       />
 
-      {toast && (
-        <div className="fixed bottom-5 right-5 z-50 max-w-md rounded-lg border px-3.5 py-2.5 text-xs shadow-2xl flex items-center gap-2 bg-[#141720] border-[#2E3648] text-[#ECF0F7]">
-          {toast.tone === 'ok' && <CheckCircle2 className="h-4 shrink-0 text-emerald-400 w-4" />}
-          {toast.tone === 'warn' && <AlertTriangle className="h-4 shrink-0 text-amber-400 w-4" />}
-          {toast.tone === 'err' && <XCircle className="h-4 shrink-0 text-rose-400 w-4" />}
-          <span>{toast.msg}</span>
-        </div>
-      )}
+      {!selectedTopic && toastNotice}
     </div>
   );
 }

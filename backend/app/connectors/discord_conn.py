@@ -61,6 +61,7 @@ class DiscordConnector:
                     "member_count": data.get("approximate_member_count"),
                     "online_count": data.get("approximate_presence_count"),
                     "welcome_channel": channel.get("name") or "",
+                    "welcome_channel_id": str(channel.get("id") or ""),
                     "url": f"https://discord.gg/{code}",
                 }
         except Exception:
@@ -84,10 +85,14 @@ class DiscordConnector:
                 meta["member_count"] = invite_info.get("member_count")
                 meta["online_count"] = invite_info.get("online_count")
                 meta["welcome_channel"] = invite_info.get("welcome_channel") or ""
+                meta["welcome_channel_id"] = str(invite_info.get("welcome_channel_id") or "")
                 if not guild_id and invite_info.get("guild_id"):
                     guild_id = invite_info["guild_id"]
 
         guild_name = str(meta.get("guild_name") or f"Guild {guild_id}")
+        readable_channels: list[dict[str, str]] = []
+        meta["readable_channels"] = readable_channels
+        meta["scanned_channels"] = 0
         token = self._bot_token()
         if not token:
             return {
@@ -97,9 +102,7 @@ class DiscordConnector:
                 "guild_name": guild_name,
                 "metadata": meta,
                 "messages": [],
-                "note": (
-                    "已识别官方服务器元数据；当前未配置 DISCORD_BOT_TOKEN（Beeper discordgo 桥默认仅同步 DM/群聊，若需直读服务器公开文字频道，可在设置中填入 DISCORD_BOT_TOKEN 或在 Beeper 开启 Discord 服务器频道桥接）。"
-                ),
+                "note": "只同步服务器资料。配置有频道读取权限的 Discord Bot，或绑定本项目的 Beeper Discord 会话，才能读取聊天。",
             }
 
         headers = {"Authorization": f"Bot {token}", "User-Agent": "SignalFirstCRMbot/1.0"}
@@ -125,14 +128,20 @@ class DiscordConnector:
                 if not cid:
                     continue
                 scanned_channels += 1
-                m_resp = await client.get(
-                    f"{DISCORD_API_BASE}/channels/{cid}/messages",
-                    headers=headers,
-                    params={"limit": messages_per_channel},
-                )
-                if m_resp.status_code != 200:
+                try:
+                    m_resp = await client.get(
+                        f"{DISCORD_API_BASE}/channels/{cid}/messages",
+                        headers=headers,
+                        params={"limit": messages_per_channel},
+                    )
+                    if m_resp.status_code != 200:
+                        continue
+                    raw_msgs = m_resp.json()
+                except (httpx.RequestError, ValueError):
                     continue
-                raw_msgs = m_resp.json() if isinstance(m_resp.json(), list) else []
+                if not isinstance(raw_msgs, list) or any(not isinstance(msg, dict) for msg in raw_msgs):
+                    continue
+                readable_channels.append({"id": cid, "name": cname})
                 for msg in raw_msgs:
                     author = msg.get("author") or {}
                     if author.get("bot"):
@@ -173,7 +182,7 @@ class DiscordConnector:
             "guild_name": guild_name,
             "metadata": meta,
             "messages": items,
-            "note": f"已通过 Discord Bot API 扫描 {scanned_channels} 个文字频道，拉取 {len(items)} 条消息。",
+            "note": f"Discord Bot API 已读取 {len(readable_channels)}/{scanned_channels} 个文字频道，拉取 {len(items)} 条消息。",
         }
 
     def get_status(self) -> dict[str, Any]:

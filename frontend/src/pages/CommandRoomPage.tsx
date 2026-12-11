@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Terminal,
   ShieldAlert,
@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   Trash2,
   HelpCircle,
-  Send,
   ArrowUpRight,
   Archive,
   VolumeX,
@@ -17,9 +16,13 @@ import {
 import { api } from '../api';
 import type { BriefingData, CommandHistoryItem, Topic } from '../types';
 import { ChannelBadge, ModuleTag, StatusPill, formatShortTime } from '../components/Badges';
+import { SourceLink } from '../components/BotMarkdown';
+import { CommandComposer, normalizeCommandLeader } from '../components/CommandComposer';
+import { InteractiveBotReply } from '../components/ReplyActions';
 
 interface CommandRoomPageProps {
   briefing: BriefingData | null;
+  projectSlug?: string;
   onSelectTopic: (topic: Topic) => void;
   onRefresh: () => Promise<void>;
   onLoadSandbox: () => Promise<void>;
@@ -45,53 +48,216 @@ const QUICK_COMMANDS = [
   },
 ];
 
+// Redact credentials in both current and legacy conversation history.
+const MATRIX_BIND = /^[/／\\]\s*matrix\s+bind(?:\s|$)/i;
+const EMPTY_HISTORY: CommandHistoryItem[] = [];
+
+interface SlashTurn {
+  project: string;
+  afterId: number;
+  command: CommandHistoryItem;
+  reply?: CommandHistoryItem;
+}
+
+function matrixToken(message: string): string | undefined {
+  return message.replace(MATRIX_BIND, '').trim().split(/\s+/)[2];
+}
+
+function withoutMatrixBindings(history: CommandHistoryItem[]): CommandHistoryItem[] {
+  const tokens = history
+    .filter((item) => item.role === 'user' && MATRIX_BIND.test(item.message.trim()))
+    .flatMap((item) => matrixToken(item.message.trim()) ?? []);
+  let skip = false;
+  return history.filter((item) => {
+    if (item.role === 'user') skip = MATRIX_BIND.test(item.message.trim());
+    return !skip && !tokens.some((token) =>
+      item.message.includes(token) || JSON.stringify(item.action_payload ?? {}).includes(token));
+  });
+}
+
+function mergeHistory(remote: CommandHistoryItem[], turns: SlashTurn[]): CommandHistoryItem[] {
+  const history = [...remote];
+  for (const { afterId, command, reply } of turns) {
+    const match = reply ? history.findIndex((item, index) => {
+      const user = history[index - 1];
+      const message = item.message.trim();
+      const question = user?.message.trim();
+      if (item.id <= afterId || item.role !== 'assistant' || user?.role !== 'user' || !question || !message) return false;
+      const start = command.message.length - question.length;
+      return command.message.endsWith(question) && (start === 0 || /\s/.test(command.message[start - 1]))
+        && (reply.message === message || reply.message.endsWith(` ${message}`));
+    }) : -1;
+    if (match >= 0) {
+      history[match - 1] = { ...history[match - 1], message: command.message };
+    } else {
+      history.push(command);
+      if (reply) history.push(reply);
+    }
+  }
+  return history.sort((first, second) => Date.parse(first.created_at) - Date.parse(second.created_at));
+}
+
 export function CommandRoomPage({
   briefing,
+  projectSlug,
   onSelectTopic,
   onRefresh,
   onLoadSandbox,
   onToast,
 }: CommandRoomPageProps) {
-  const [history, setHistory] = useState<CommandHistoryItem[]>([]);
+  const [serverHistory, setServerHistory] = useState(() => new Map<string, CommandHistoryItem[]>());
+  const [slashTurns, setSlashTurns] = useState<SlashTurn[]>([]);
+  const [resolvedProject, setResolvedProject] = useState<string>();
   const [input, setInput] = useState('');
+  const [clearingProject, setClearingProject] = useState<string | null>(null);
+  const [composerRevision, setComposerRevision] = useState(0);
+  const [focusRevision, setFocusRevision] = useState(0);
   const [sending, setSending] = useState(false);
   const [busySpotId, setBusySpotId] = useState<number | null>(null);
   const [showNoise, setShowNoise] = useState(false);
   const [showFaq, setShowFaq] = useState(false);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const historyRef = useRef<HTMLDivElement>(null);
+  const sendPending = useRef(false);
+  const clearPending = useRef<string | null>(null);
+  const inputRevision = useRef(0);
+  const localMessageId = useRef(0);
+  const historyRequests = useRef(new Map<string, number>());
+  const targetProject = projectSlug ?? resolvedProject;
+  const scope = targetProject ?? '';
+  const remote = serverHistory.get(scope) ?? EMPTY_HISTORY;
+  const history = useMemo(() => {
+    if (clearingProject === '' || clearingProject === scope) return EMPTY_HISTORY;
+    return mergeHistory(remote, slashTurns.filter((turn) => turn.project === scope));
+  }, [clearingProject, remote, scope, slashTurns]);
+  const recall = useMemo(() => history
+    .filter((item) => item.role === 'user' && !MATRIX_BIND.test(item.message.trim()))
+    .map((item) => item.message), [history]);
+  const latestMessageId = history.at(-1)?.id;
 
-  const loadHistory = async () => {
+  const loadHistory = useCallback(async (slug?: string) => {
+    const key = slug ?? '';
+    if (clearPending.current === '' || clearPending.current === key) return;
+    const request = (historyRequests.current.get(key) ?? 0) + 1;
+    historyRequests.current.set(key, request);
     try {
-      const h = await api.getCommandHistory();
-      setHistory(h);
+      const items = withoutMatrixBindings(await api.getCommandHistory(slug));
+      if (clearPending.current !== '' && clearPending.current !== key && historyRequests.current.get(key) === request) {
+        setServerHistory((current) => new Map(current).set(key, items));
+      }
     } catch {
       // ignore initial
     }
-  };
-
-  useEffect(() => {
-    loadHistory();
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [history.length]);
+    void loadHistory(targetProject);
+  }, [loadHistory, targetProject]);
+
+  useEffect(() => {
+    const feed = historyRef.current;
+    if (feed && latestMessageId !== undefined) feed.scrollTop = feed.scrollHeight;
+  }, [latestMessageId]);
 
   const handleSend = async (customText?: string) => {
-    const msg = (customText ?? input).trim();
-    if (!msg || sending) return;
+    const submittedInput = input;
+    const msg = normalizeCommandLeader((customText ?? submittedInput).trim());
+    if (!msg || sendPending.current) return;
+    const binding = MATRIX_BIND.test(msg);
+    if (binding && !msg.startsWith('/')) {
+      onToast('绑定机器人请用 /matrix bind。', 'warn');
+      return;
+    }
+    sendPending.current = true;
     setSending(true);
-    if (!customText) setInput('');
+    const clearConversation = msg.toLowerCase() === '/clear';
+    const submittedRevision = inputRevision.current;
+    if (clearConversation) {
+      clearPending.current = scope;
+      historyRequests.current.set(scope, (historyRequests.current.get(scope) ?? 0) + 1);
+      setClearingProject(scope);
+      setComposerRevision((revision) => revision + 1);
+      setInput('');
+    }
+    const token = binding ? matrixToken(msg) : undefined;
+    const redact = (text: string) => token ? text.replaceAll(token, '••••') : text;
     try {
-      const res = await api.sendCommand(msg);
-      await loadHistory();
+      if (msg.startsWith('/')) {
+        const afterId = remote[remote.length - 1]?.id ?? 0;
+        const result = await api.runAgentCommand(msg, targetProject);
+        if (!result.ok || (clearConversation && result.reply !== '已清空当前对话。')) {
+          throw new Error(result.reply || '机器人没有执行指令');
+        }
+        const project = scope || result.project_slug;
+        if (!projectSlug && project) setResolvedProject(project);
+        if (clearConversation) {
+          historyRequests.current.set(project, (historyRequests.current.get(project) ?? 0) + 1);
+          setServerHistory((current) => new Map(current).set(scope, EMPTY_HISTORY).set(project, EMPTY_HISTORY));
+          setSlashTurns((current) => current.filter((turn) => turn.project !== project && turn.project !== scope));
+          return;
+        }
+        const contents = redact(result.reply).trim();
+        const created_at = new Date().toISOString();
+        const command: CommandHistoryItem = {
+          id: --localMessageId.current,
+          role: 'user',
+          message: binding ? '/matrix bind' : msg,
+          intent: '',
+          action_payload: {},
+          created_at,
+        };
+        const reply: CommandHistoryItem | undefined = contents ? {
+          id: --localMessageId.current,
+          role: 'assistant',
+          message: contents,
+          intent: '',
+          action_payload: {},
+          created_at,
+        } : undefined;
+        const cleared = msg.toLowerCase() === '/clear-history' && contents.includes('已清空当前项目历史。');
+        setSlashTurns((current) => [
+          ...(cleared ? current.filter((turn) => turn.project !== project) : current).slice(-19),
+          { project, afterId, command, reply },
+        ]);
+        if (cleared) setServerHistory((current) => new Map(current).set(project, EMPTY_HISTORY));
+        await loadHistory(project || undefined);
+      } else {
+        const res = await api.sendCommand(msg, targetProject);
+        if (res.intent === 'command_hint') {
+          onToast(res.reply, 'warn');
+          return;
+        }
+        await loadHistory(targetProject);
+        onToast(`司令部指令已执行 (${res.intent})`, 'ok');
+      }
+      if (customText === undefined) {
+        setInput((current) => (current === submittedInput ? '' : current));
+      }
       await onRefresh();
-      onToast(`司令部指令已执行 (${res.intent})`, 'ok');
-    } catch (e: any) {
-      onToast(`指令执行失败: ${e.message}`, 'err');
+    } catch (error) {
+      if (clearConversation) {
+        clearPending.current = null;
+        if (inputRevision.current === submittedRevision) setInput(submittedInput);
+        void loadHistory(targetProject);
+      }
+      onToast(`指令执行失败: ${redact(error instanceof Error ? error.message : String(error))}`, 'err');
     } finally {
+      if (clearConversation) {
+        clearPending.current = null;
+        setClearingProject(null);
+      }
+      sendPending.current = false;
       setSending(false);
     }
+  };
+
+  const prefillFollowUp = (draft: string) => {
+    if (!input.trim()) {
+      inputRevision.current += 1;
+      setInput(draft);
+    } else if (input !== draft) {
+      onToast('已保留你正在写的草稿。', 'ok');
+    }
+    setFocusRevision((revision) => revision + 1);
   };
 
   const handleSpotCheck = async (
@@ -137,14 +303,14 @@ export function CommandRoomPage({
   const isEmpty = !briefing || briefing.scanned_total === 0;
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[1.2fr_0.95fr] gap-5 items-start">
+    <div className="grid min-w-0 grid-cols-1 items-start gap-4 sm:gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,0.95fr)]">
       {/* Left column: Daily Briefing Card + Borderline Spot Check */}
-      <div className="space-y-5">
+      <div className="min-w-0 space-y-4 [overflow-wrap:anywhere] sm:space-y-5">
         {/* Daily Briefing Header Card */}
         <section className="rounded-xl border border-[#222630] bg-[#111318] overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E222B] px-5 py-4">
-            <div>
-              <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E222B] px-3 py-4 sm:px-5">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="h-2 w-2 rounded-full bg-emerald-400" />
                 <h2 className="text-[15px] font-semibold text-[#F1F3F8]">每日去重简报卡</h2>
                 <span className="font-mono text-[11px] text-[#697284]">
@@ -158,7 +324,7 @@ export function CommandRoomPage({
             {isEmpty && (
               <button
                 onClick={onLoadSandbox}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#5E6AD2] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#6E7AF0] transition"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-md bg-[#5E6AD2] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#6E7AF0] sm:min-h-0"
               >
                 <Sparkles className="h-3.5 w-3.5"/>
                 导入 hypit 四渠道沙盒体验
@@ -168,14 +334,14 @@ export function CommandRoomPage({
 
           {/* Compact Metric Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#1E222B] border-b border-[#1E222B]">
-            <div className="px-5 py-3.5">
+            <div className="px-3 py-3.5 sm:px-5">
               <div className="text-[11px] text-[#7D8699]">全渠道扫描</div>
               <div className="mt-1 font-mono text-2xl font-semibold text-[#F0F2F7]">
                 {briefing?.scanned_total ?? 0}
               </div>
               <div className="mt-0.5 text-[11px] text-[#656E80]">Discord · X · GH · Reddit</div>
             </div>
-            <div className="px-5 py-3.5">
+            <div className="px-3 py-3.5 sm:px-5">
               <div className="text-[11px] text-[#7D8699]">拦截噪音</div>
               <div className="mt-1 flex items-baseline gap-2">
                 <span className="font-mono text-2xl font-semibold text-[#A2AAB9]">
@@ -187,24 +353,24 @@ export function CommandRoomPage({
               </div>
               <button
                 onClick={() => setShowNoise((v) => !v)}
-                className="mt-0.5 text-[11px] text-[#7E8AEF] hover:underline"
+                className="mt-0.5 min-h-11 text-[11px] text-[#7E8AEF] hover:underline sm:min-h-0"
               >
                 {showNoise ? '收起噪音池' : '抽查拦截明细'}
               </button>
             </div>
-            <div className="px-5 py-3.5">
+            <div className="px-3 py-3.5 sm:px-5">
               <div className="text-[11px] text-[#7D8699]">使用咨询分流</div>
               <div className="mt-1 font-mono text-2xl font-semibold text-sky-300">
                 {briefing?.support_faq_count ?? 0}
               </div>
               <button
                 onClick={() => setShowFaq((v) => !v)}
-                className="mt-0.5 text-[11px] text-[#7E8AEF] hover:underline"
+                className="mt-0.5 min-h-11 text-[11px] text-[#7E8AEF] hover:underline sm:min-h-0"
               >
                 {showFaq ? '收起咨询池' : '查看 FAQ 统计'}
               </button>
             </div>
-            <div className="px-5 py-3.5">
+            <div className="px-3 py-3.5 sm:px-5">
               <div className="text-[11px] text-[#7D8699]">去重待拍板议题</div>
               <div className="mt-1 flex items-baseline gap-2">
                 <span className="font-mono text-2xl font-semibold text-[#B4BDFF]">
@@ -225,8 +391,8 @@ export function CommandRoomPage({
 
           {/* Optional Noise / FAQ expandable preview + Beeper physical triage */}
           {showNoise && (
-            <div className="border-b border-[#1E222B] bg-[#0D0F14] px-5 py-3.5 space-y-2">
-              <div className="flex items-center justify-between">
+            <div className="space-y-2 border-b border-[#1E222B] bg-[#0D0F14] px-3 py-3.5 sm:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-[#A4ADBF]">
                   已拦截噪音样本（支持直接将 Beeper 水聊频道物理归档 / 降优）
                 </span>
@@ -241,8 +407,8 @@ export function CommandRoomPage({
                       key={n.id}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#1E232E] bg-[#12151C] px-3 py-2 text-xs"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                      <div className="min-w-0 basis-full sm:flex-1 sm:basis-auto">
+                        <div className="flex flex-wrap items-center gap-2">
                           <ChannelBadge source={n.source_type}/>
                           <span className="text-[#CBD2E0] font-medium">{n.author_display}</span>
                           <span className="text-[#6B7487]">{n.channel_name}</span>
@@ -255,17 +421,17 @@ export function CommandRoomPage({
                         </div>
                       </div>
                       {(n.source_type === 'discord' || n.source_type === 'x') && (
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             onClick={() => handleBeeperPhysicalTriage(n.chat_id || '', 'low_priority')}
-                            className="inline-flex items-center gap-1 rounded border border-[#2A303E] bg-[#181C26] px-2 py-1 text-[11px] text-[#AEB7C8] hover:text-white"
+                            className="inline-flex min-h-11 items-center gap-1 rounded border border-[#2A303E] bg-[#181C26] px-2 py-1 text-[11px] text-[#AEB7C8] hover:text-white sm:min-h-0"
                           >
                             <VolumeX className="h-3 w-3"/>
                             标为低优
                           </button>
                           <button
                             onClick={() => handleBeeperPhysicalTriage(n.chat_id || '', 'archive')}
-                            className="inline-flex items-center gap-1 rounded border border-[#2A303E] bg-[#181C26] px-2 py-1 text-[11px] text-[#AEB7C8] hover:text-white"
+                            className="inline-flex min-h-11 items-center gap-1 rounded border border-[#2A303E] bg-[#181C26] px-2 py-1 text-[11px] text-[#AEB7C8] hover:text-white sm:min-h-0"
                           >
                             <Archive className="h-3 w-3"/>
                             归档
@@ -282,7 +448,7 @@ export function CommandRoomPage({
           )}
 
           {showFaq && (
-            <div className="border-b border-[#1E222B] bg-[#0D0F14] px-5 py-3.5 space-y-2">
+            <div className="space-y-2 border-b border-[#1E222B] bg-[#0D0F14] px-3 py-3.5 sm:px-5">
               <div className="text-xs font-medium text-sky-300">
                 使用咨询池（已自动移出产品需求队列，仅保留热点统计）
               </div>
@@ -313,7 +479,7 @@ export function CommandRoomPage({
 
           {/* Top Deduplicated Topics */}
           <div className="divide-y divide-[#1C2029]">
-            <div className="flex items-center justify-between px-5 py-2.5 bg-[#13161D]">
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-[#13161D] px-3 py-2.5 sm:px-5">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[#858E9F]">
                 今日去重议题（点击展开 7 项客观维度与原话抽屉）
               </span>
@@ -324,7 +490,7 @@ export function CommandRoomPage({
                 <button
                   key={topic.id}
                   onClick={() => onSelectTopic(topic)}
-                  className="w-full text-left px-5 py-3.5 hover:bg-[#171B23] transition flex items-start justify-between gap-4 group"
+                  className="group flex w-full items-start justify-between gap-2 px-3 py-3.5 text-left transition hover:bg-[#171B23] sm:gap-4 sm:px-5"
                 >
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
@@ -364,7 +530,7 @@ export function CommandRoomPage({
 
         {/* Borderline Spot Check (3-Second Blind Box) */}
         <section className="rounded-xl border border-[#242936] bg-[#111318] overflow-hidden">
-          <div className="flex items-center justify-between border-b border-[#1E222B] px-5 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222B] px-3 py-3.5 sm:px-5">
             <div className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 text-amber-300"/>
               <h3 className="text-sm font-semibold text-[#EEF0F6]">灰区盲盒抽检（Borderline Spot Check）</h3>
@@ -374,9 +540,9 @@ export function CommandRoomPage({
           <div className="divide-y divide-[#1D212A]">
             {briefing?.borderline_spot_checks?.length ? (
               briefing.borderline_spot_checks.map((item) => (
-                <div key={item.id} className="px-5 py-3.5 space-y-2.5">
+                <div key={item.id} className="space-y-2.5 px-3 py-3.5 sm:px-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <ChannelBadge source={item.source_type}/>
                       <span className="text-xs font-medium text-[#E0E4EE]">{item.author_display}</span>
                       <span className="text-[11px] text-[#6B7487]">{item.channel_name}</span>
@@ -389,11 +555,11 @@ export function CommandRoomPage({
                   <p className="text-xs text-[#9AA3B5] leading-relaxed">{item.original_content}</p>
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <span className="text-[11px] text-[#6D7688]">初筛理由：{item.triage_reason}</span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         disabled={busySpotId === item.id}
                         onClick={() => handleSpotCheck(item.id, 'keep_signal')}
-                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/22 disabled:opacity-50"
+                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/22 disabled:opacity-50 sm:min-h-0"
                       >
                         <CheckCircle2 className="h-3 w-3"/>
                         该留（提为信号）
@@ -401,7 +567,7 @@ export function CommandRoomPage({
                       <button
                         disabled={busySpotId === item.id}
                         onClick={() => handleSpotCheck(item.id, 'good_drop')}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#303747] bg-[#181C24] px-2.5 py-1 text-[11px] font-medium text-[#C5CCDA] hover:bg-[#222836] disabled:opacity-50"
+                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-[#303747] bg-[#181C24] px-2.5 py-1 text-[11px] font-medium text-[#C5CCDA] hover:bg-[#222836] disabled:opacity-50 sm:min-h-0"
                       >
                         <Trash2 className="h-3 w-3"/>
                         扔得好
@@ -409,7 +575,7 @@ export function CommandRoomPage({
                       <button
                         disabled={busySpotId === item.id}
                         onClick={() => handleSpotCheck(item.id, 'move_faq')}
-                        className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
+                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-50 sm:min-h-0"
                       >
                         <HelpCircle className="h-3 w-3"/>
                         归咨询池
@@ -428,8 +594,8 @@ export function CommandRoomPage({
       </div>
 
       {/* Right column: Command Room Natural Language Console */}
-      <section className="rounded-xl border border-[#222630] bg-[#111318] flex flex-col h-[calc(100vh-148px)] min-h-[560px] sticky top-5">
-        <div className="border-b border-[#1E222B] px-5 py-4">
+      <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-[#222630] bg-[#111318] xl:sticky xl:top-5 xl:h-[calc(100dvh-148px)] xl:min-h-[560px]">
+        <div className="shrink-0 border-b border-[#1E222B] px-3 py-4 sm:px-5">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-[#8A95F8]"/>
             <h2 className="text-[15px] font-semibold text-[#F1F3F8]">司令部自然语言控制台</h2>
@@ -440,22 +606,22 @@ export function CommandRoomPage({
         </div>
 
         {/* Quick prompts */}
-        <div className="border-b border-[#1C2029] px-4 py-2.5 flex flex-wrap gap-1.5 bg-[#0E1015]">
+        <div className="grid shrink-0 grid-cols-2 gap-1.5 border-b border-[#1C2029] bg-[#0E1015] px-3 py-2.5 sm:flex sm:flex-wrap sm:px-4">
           {QUICK_COMMANDS.map((cmd) => (
             <button
               key={cmd.label}
               disabled={sending}
               onClick={() => handleSend(cmd.text)}
-              className="inline-flex items-center gap-1 rounded-md border border-[#262C3B] bg-[#151922] px-2.5 py-1 text-[11px] text-[#B8C0D0] hover:border-[#5E6AD2]/60 hover:text-white transition"
+              className="inline-flex min-h-11 min-w-0 items-center gap-1 rounded-md border border-[#262C3B] bg-[#151922] px-2.5 py-1 text-left text-[11px] text-[#B8C0D0] transition hover:border-[#5E6AD2]/60 hover:text-white sm:min-h-0"
             >
-              <ArrowUpRight className="h-3 w-3 text-[#838EF5]"/>
+              <ArrowUpRight className="h-3 w-3 shrink-0 text-[#838EF5]"/>
               {cmd.label}
             </button>
           ))}
         </div>
 
         {/* Conversation feed */}
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3">
+        <div ref={historyRef} className="min-h-0 max-h-[min(48dvh,24rem)] flex-1 space-y-3 overflow-y-auto px-3 py-4 [overflow-wrap:anywhere] sm:px-4 xl:max-h-none">
           {history.length === 0 && (
             <div className="rounded-lg border border-dashed border-[#262C3A] bg-[#0D0F14] p-4 text-xs text-[#838C9E] space-y-2">
               <div className="font-medium text-[#CBD2E0]">试试直接对 Bot 下指令：</div>
@@ -469,13 +635,14 @@ export function CommandRoomPage({
             </div>
           )}
 
-          {history.map((item) => {
+          {history.map((item, index) => {
             const isUser = item.role === 'user';
+            const previous = history[index - 1];
             const hits = item.action_payload?.hits;
             const rule = item.action_payload?.rule;
             return (
               <div
-                key={item.id}
+                key={`${scope}:${item.id}`}
                 className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
               >
                 <div
@@ -491,39 +658,42 @@ export function CommandRoomPage({
                       {item.intent}
                     </div>
                   )}
-                  <div className="whitespace-pre-wrap">{item.message}</div>
-
-                  {rule && (
-                    <div className="mt-2 rounded border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200">
-                      Rule v{rule.version} · {rule.status} · {rule.title}
-                      {rule.diff_summary && (
-                        <div className="mt-0.5 text-emerald-300/80 whitespace-pre-wrap">
-                          {rule.diff_summary}
+                  {isUser ? <div className="whitespace-pre-wrap wrap-anywhere">{item.message}</div> : (
+                    <InteractiveBotReply project={scope} text={item.message} followUp={prefillFollowUp}
+                      request={previous?.role === 'user' ? normalizeCommandLeader(previous.message) : undefined}>
+                      {rule && (
+                        <div className="mt-2 rounded border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200">
+                          Rule v{rule.version} · {rule.status} · {rule.title}
+                          {rule.diff_summary && (
+                            <div className="mt-0.5 text-emerald-300/80 whitespace-pre-wrap">
+                              {rule.diff_summary}
+                            </div>
+                          )}
                         </div>
                       )}
-                    </div>
-                  )}
 
-                  {Array.isArray(hits) && hits.length > 0 && (
-                    <div className="mt-2 space-y-1.5">
-                      {hits.slice(0, 6).map((h: any, idx: number) => (
-                        <div
-                          key={idx}
-                          className="rounded border border-[#282F3E] bg-[#0F1218] px-2.5 py-1.5 text-[11px]"
-                        >
-                          <div className="flex items-center gap-2">
-                            <ChannelBadge source={h.source_type}/>
-                            <span className="font-medium text-[#E4E8F0]">
-                              {h.author_display || h.author_handle}
-                            </span>
-                            <span className="text-[#6E7789]">{h.channel_name}</span>
-                          </div>
-                          <div className="mt-1 text-[#A4ADBF] line-clamp-2">
-                            {h.title || h.content}
-                          </div>
+                      {Array.isArray(hits) && hits.length > 0 && (
+                        <div className="mt-2 space-y-1.5">
+                          {hits.slice(0, 6).map((h: any, idx: number) => (
+                            <div
+                              key={idx}
+                              className="rounded border border-[#282F3E] bg-[#0F1218] px-2.5 py-1.5 text-[11px]"
+                            >
+                              <div className="flex flex-wrap items-center gap-2">
+                                <ChannelBadge source={h.source_type}/>
+                                <span className="font-medium text-[#E4E8F0]">
+                                  {h.author_display || h.author_handle}
+                                </span>
+                                <span className="text-[#6E7789]">{h.channel_name}</span>
+                              </div>
+                              <div className="mt-1 text-[#A4ADBF] line-clamp-2">
+                                <SourceLink href={h.url}>{h.title || h.content}</SourceLink>
+                              </div>
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
+                      )}
+                    </InteractiveBotReply>
                   )}
                 </div>
                 <span className="mt-1 px-1 font-mono text-[10px] text-[#5D6678]">
@@ -532,32 +702,21 @@ export function CommandRoomPage({
               </div>
             );
           })}
-          <div ref={endRef} />
         </div>
 
-        {/* Input box */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleSend();
+        <CommandComposer
+          value={input}
+          onChange={(value) => {
+            inputRevision.current += 1;
+            setInput(value);
           }}
-          className="border-t border-[#1E222B] p-3 flex items-center gap-2 bg-[#0E1015]"
-        >
-          <input
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="输入指令：立规矩 / 合并议题 / Pre-Flight 预演 / Close the Loop..."
-            className="flex-1 rounded-md border border-[#282E3C] bg-[#141720] px-3 py-2 text-xs text-[#EEF1F7] placeholder-[#616A7C] focus:border-[#5E6AD2] focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={sending || !input.trim()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#5E6AD2] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#6E7AF0] disabled:opacity-45 transition"
-          >
-            <Send className="h-3.5 w-3.5"/>
-            执行
-          </button>
-        </form>
+          onSubmit={() => void handleSend()}
+          history={recall}
+          busy={sending}
+          projectSlug={targetProject}
+          resetRevision={composerRevision}
+          focusRevision={focusRevision}
+        />
       </section>
     </div>
   );

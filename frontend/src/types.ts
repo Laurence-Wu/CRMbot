@@ -20,6 +20,23 @@ export interface ProjectGroup {
   updated_at: string;
 }
 
+export type ProjectAccessStatus = 'readable' | 'pending' | 'reference';
+
+export interface ProjectChannelAccess {
+  name: string;
+  status: ProjectAccessStatus;
+  server?: string | null;
+  url?: string | null;
+  detail?: string | null;
+}
+
+export interface ProjectPlatformAccess {
+  platform: string;
+  status: ProjectAccessStatus;
+  channels: ProjectChannelAccess[];
+  detail?: string | null;
+}
+
 export interface SystemStatus {
   beeper: {
     reachable: boolean;
@@ -263,6 +280,7 @@ export interface DraftItem {
 }
 
 export interface BriefingData {
+  project_slug?: string;
   generated_at: string;
   scanned_total: number;
   noise_blocked: number;
@@ -272,10 +290,27 @@ export interface BriefingData {
   active_topics_count: number;
   resurfaced_count: number;
   snoozed_count: number;
+  by_channel?: Record<string, { total: number; live: number; signals: number }>;
   faq_items: RawBriefItem[];
   noise_items: RawBriefItem[];
   borderline_spot_checks: RawBriefItem[];
   top_topics: Topic[];
+}
+
+export interface ReplyContextTab {
+  view: string;
+  label: string;
+  count?: number | null;
+}
+
+export interface ReplyContext {
+  view: string;
+  title: string;
+  markdown: string;
+  comment_markdown?: string;
+  tabs: ReplyContextTab[];
+  question: string;
+  related_topics?: Array<Pick<ReplyContextTab, 'view' | 'label'>>;
 }
 
 export interface ProceduralRule {
@@ -342,4 +377,12 @@ export interface CommandHistoryItem {
   intent: string;
   action_payload: Record<string, any>;
   created_at: string;
+}
+
+export interface CommandCompletion {
+  insert: string;
+  display: string;
+  desc: string;
+  submenu?: boolean;
+  latency?: string;
 }

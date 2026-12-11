@@ -241,11 +241,14 @@ export function SettingsPage({
   };
 
   return (
-    <form onSubmit={handleSave} className="space-y-5 max-w-4xl">
-      <section className="rounded-xl border border-[#222630] bg-[#111318] p-5 space-y-4">
+    <form
+      onSubmit={handleSave}
+      className="min-w-0 max-w-4xl space-y-5 wrap-anywhere [&_input:not([type=checkbox])]:min-w-0 max-sm:[&_input:not([type=checkbox])]:min-h-11 max-sm:[&_input:not([type=checkbox])]:text-base max-sm:[&_button]:min-h-11"
+    >
+      <section className="rounded-xl border border-[#222630] bg-[#111318] p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <KeyRound className="h-4 text-[#8A95F8] w-4" />
+            <KeyRound className="h-4 w-4 shrink-0 text-[#8A95F8]" />
             <h2 className="font-display text-sm font-semibold text-[#F0F2F7]">
               DeepSeek 大模型配置（dev_02 密钥热接入）
             </h2>
@@ -320,10 +323,10 @@ export function SettingsPage({
         </div>
       </section>
 
-      <section className="rounded-xl border border-[#222630] bg-[#111318] p-5 space-y-4">
+      <section className="rounded-xl border border-[#222630] bg-[#111318] p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Radio className="h-4 text-indigo-400 w-4" />
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Radio className="h-4 w-4 shrink-0 text-indigo-400" />
             <h2 className="font-display text-sm font-semibold text-[#F0F2F7]">
               Beeper Desktop 本地连接（Discord + X）
             </h2>
@@ -356,7 +359,7 @@ export function SettingsPage({
           {status?.beeper.authenticated && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
               <div className="rounded-md border border-[#262D3D] bg-[#0F1218] px-3 py-2 flex items-center justify-between gap-2">
-                <div>
+                <div className="min-w-0">
                   <div className="text-[10px] font-mono uppercase tracking-wider text-indigo-300">
                     Discord Bridge
                   </div>
@@ -376,7 +379,7 @@ export function SettingsPage({
                 </span>
               </div>
               <div className="rounded-md border border-[#262D3D] bg-[#0F1218] px-3 py-2 flex items-center justify-between gap-2">
-                <div>
+                <div className="min-w-0">
                   <div className="text-[10px] font-mono uppercase tracking-wider text-sky-300">
                     X (Twitter) Bridge
                   </div>
@@ -425,9 +428,9 @@ export function SettingsPage({
         </div>
 
         {/* Dedicated Beeper Rooms: Demo Chat + GitHub PR & Issues Live Feed Chat */}
-        <div className="mt-3 rounded-lg border border-[#262D3D] bg-[#0E1117] p-4 space-y-3">
+        <div className="mt-3 rounded-lg border border-[#262D3D] bg-[#0E1117] p-3 sm:p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
+            <div className="min-w-0">
               <div className="text-xs font-semibold text-[#EDF0F6]">
                 独立 Beeper 专属会话（[{status?.active_group?.name || 'hypit'}] Demo Room + GitHub PR &amp; Issues）
               </div>
@@ -439,7 +442,7 @@ export function SettingsPage({
               type="button"
               onClick={() => handleSetupBeeperRooms()}
               disabled={settingUpRooms}
-              className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-left text-xs font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
             >
               {settingUpRooms ? '创建/同步中...' : `同步 [${status?.active_group?.name || 'hypit'}] 专属会话`}
             </button>
@@ -447,9 +450,9 @@ export function SettingsPage({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-[11px] font-medium text-[#98A1B4]">独立 Demo 会话 ID</label>
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-x-2">
+                <label htmlFor="beeper-demo-room-id" className="text-[11px] font-medium text-[#98A1B4]">独立 Demo 会话 ID</label>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2">
                   {form.beeper_demo_chat_id && (
                     <button
                       type="button"
@@ -470,6 +473,7 @@ export function SettingsPage({
                 </div>
               </div>
               <input
+                id="beeper-demo-room-id"
                 value={form.beeper_demo_chat_id || ''}
                 onChange={(e) => setForm({ ...form, beeper_demo_chat_id: e.target.value })}
                 placeholder="点击上方按钮自动创建 [hypit] Demo Room"
@@ -477,9 +481,9 @@ export function SettingsPage({
               />
             </div>
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-[11px] font-medium text-[#98A1B4]">GitHub PR &amp; Issues 实时频道 ID</label>
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-x-2">
+                <label htmlFor="beeper-github-room-id" className="text-[11px] font-medium text-[#98A1B4]">GitHub PR &amp; Issues 实时频道 ID</label>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2">
                   {form.beeper_github_feed_chat_id && (
                     <button
                       type="button"
@@ -500,6 +504,7 @@ export function SettingsPage({
                 </div>
               </div>
               <input
+                id="beeper-github-room-id"
                 value={form.beeper_github_feed_chat_id || ''}
                 onChange={(e) => setForm({ ...form, beeper_github_feed_chat_id: e.target.value })}
                 placeholder="点击上方按钮自动创建 [hypit] GitHub PR & Issues"
@@ -507,25 +512,25 @@ export function SettingsPage({
               />
             </div>
           </div>
-          <label className="inline-flex items-center gap-2 text-[11px] text-[#A2ACBF] cursor-pointer">
+          <label className="inline-flex min-h-11 items-start gap-2 text-[11px] text-[#A2ACBF] cursor-pointer sm:min-h-0 sm:items-center">
             <input
               type="checkbox"
               checked={(form.beeper_github_auto_push || 'true') === 'true'}
               onChange={(e) =>
                 setForm({ ...form, beeper_github_auto_push: e.target.checked ? 'true' : 'false' })
               }
-              className="rounded border-[#30384C] bg-[#0D0F14]"
+              className="mt-0.5 shrink-0 rounded border-[#30384C] bg-[#0D0F14] sm:mt-0"
             />
             每次同步 GitHub 仓库后自动将新过滤的 Issue / PR 卡片实时推送至 Beeper 专属频道（自动去重）
           </label>
         </div>
 
         {/* Project Groups: hypit + extensible multi-project support */}
-        <div className="mt-3 rounded-lg border border-[#262D3D] bg-[#0E1117] p-4 space-y-3">
+        <div className="mt-3 rounded-lg border border-[#262D3D] bg-[#0E1117] p-3 sm:p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <FolderKanban className="h-4 text-[#8E9AF8] w-4" />
-              <div>
+              <FolderKanban className="h-4 w-4 shrink-0 text-[#8E9AF8]" />
+              <div className="min-w-0">
                 <div className="text-xs font-semibold text-[#EDF0F6]">
                   多项目分组管理（当前：[{status?.active_group?.name || 'hypit'}]）
                 </div>
@@ -542,14 +547,14 @@ export function SettingsPage({
               return (
                 <div
                   key={grp.slug}
-                  className={`rounded-lg border p-3 flex items-start justify-between gap-2.5 ${
+                  className={`flex min-w-0 flex-col items-start justify-between gap-2.5 rounded-lg border p-3 sm:flex-row ${
                     isAct
                       ? 'border-[#5E6AD2]/60 bg-[#5E6AD2]/10'
                       : 'border-[#232836] bg-[#13161E]'
                   }`}
                 >
                   <div className="min-w-0 space-y-1">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-mono text-xs font-semibold text-[#F0F3FA]">
                         [{grp.name}]
                       </span>
@@ -562,7 +567,7 @@ export function SettingsPage({
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] text-[#8B94A8] truncate">
+                    <div className="text-[11px] text-[#8B94A8] sm:truncate">
                       关键词：{grp.query_keywords || grp.name}
                     </div>
                     <div className="font-mono text-[10px] text-[#6D768A]">
@@ -646,12 +651,12 @@ export function SettingsPage({
                 {creatingGroup ? '创建中...' : '新增项目组'}
               </button>
             </div>
-            <label className="md:col-span-12 inline-flex items-center gap-2 text-[11px] text-[#909AAF] cursor-pointer">
+            <label className="inline-flex min-h-11 items-start gap-2 text-[11px] text-[#909AAF] cursor-pointer sm:min-h-0 sm:items-center md:col-span-12">
               <input
                 type="checkbox"
                 checked={newGroupAutoRooms}
                 onChange={(e) => setNewGroupAutoRooms(e.target.checked)}
-                className="rounded border-[#30384C] bg-[#0D0F14]"
+                className="mt-0.5 shrink-0 rounded border-[#30384C] bg-[#0D0F14] sm:mt-0"
               />
               创建项目组时自动在 Beeper 中建立对应的 [group] Demo Room 与 [group] GitHub PR &amp; Issues 并打上 Matrix 标签
             </label>
@@ -659,7 +664,7 @@ export function SettingsPage({
         </div>
       </section>
 
-      <section className="rounded-xl border border-[#222630] bg-[#111318] p-5 space-y-4">
+      <section className="rounded-xl border border-[#222630] bg-[#111318] p-4 sm:p-5 space-y-4">
         <div className="flex items-center gap-2">
           <Github className="h-4 text-emerald-400 w-4" />
           <h2 className="font-display text-sm font-semibold text-[#F0F2F7]">
@@ -676,6 +681,14 @@ export function SettingsPage({
             : '未检测到 gh CLI 登录，可在此填入 GitHub Personal Access Token'}
         </div>
 
+        {status && (
+          <p className="text-xs text-[#B8C1D4]">
+            {status.reddit.oauth_configured
+              ? '已保存 Reddit OAuth 凭据。'
+              : 'Reddit 搜索和同步需要已获批准的 OAuth 应用。请填写 Client ID 和 Client Secret。'}
+          </p>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
             <label className="block text-[11px] font-medium text-[#98A1B4] mb-1">
@@ -690,32 +703,32 @@ export function SettingsPage({
             />
           </div>
           <div>
-            <label className="block text-[11px] font-medium text-[#98A1B4] mb-1">
-              Reddit Client ID（可选 OAuth）
+            <label htmlFor="reddit-client-id" className="block text-[11px] font-medium text-[#98A1B4] mb-1">
+              Reddit Client ID
             </label>
             <input
+              id="reddit-client-id"
               value={form.reddit_client_id || ''}
               onChange={(e) => setForm({ ...form, reddit_client_id: e.target.value })}
-              placeholder="可选"
               className="w-full rounded-md border border-[#282E3C] bg-[#0D0F14] px-3 py-2 font-mono text-xs text-[#EDF0F7] placeholder-[#5F687B]"
             />
           </div>
           <div>
-            <label className="block text-[11px] font-medium text-[#98A1B4] mb-1">
-              Reddit Client Secret（可选 OAuth）
+            <label htmlFor="reddit-client-secret" className="block text-[11px] font-medium text-[#98A1B4] mb-1">
+              Reddit Client Secret
             </label>
             <input
+              id="reddit-client-secret"
               type="password"
               value={form.reddit_client_secret || ''}
               onChange={(e) => setForm({ ...form, reddit_client_secret: e.target.value })}
-              placeholder="可选"
               className="w-full rounded-md border border-[#282E3C] bg-[#0D0F14] px-3 py-2 font-mono text-xs text-[#EDF0F7] placeholder-[#5F687B]"
             />
           </div>
         </div>
       </section>
 
-      <section className="rounded-xl border border-[#222630] bg-[#111318] p-5 space-y-4">
+      <section className="rounded-xl border border-[#222630] bg-[#111318] p-4 sm:p-5 space-y-4">
         <div className="flex items-center gap-2">
           <Sliders className="h-4 text-amber-400 w-4" />
           <h2 className="font-display text-sm font-semibold text-[#F0F2F7]">
@@ -778,7 +791,7 @@ export function SettingsPage({
         <button
           type="submit"
           disabled={saving}
-          className="inline-flex items-center gap-2 rounded-md bg-[#5E6AD2] px-4 py-2 text-xs font-semibold text-white hover:bg-[#6E7AF0] disabled:opacity-50 transition"
+          className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#5E6AD2] px-4 py-2 text-xs font-semibold text-white hover:bg-[#6E7AF0] disabled:opacity-50 transition sm:w-auto"
         >
           <Save className="h-3.5 w-3.5" />
           {saving ? '保存中...' : '保存并即时生效'}
